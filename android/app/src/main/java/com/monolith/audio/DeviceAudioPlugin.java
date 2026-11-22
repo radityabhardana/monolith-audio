@@ -84,10 +84,11 @@ public class DeviceAudioPlugin extends Plugin {
         String lowerPath = path.toLowerCase().replace('\\', '/');
         String lowerName = fileName.toLowerCase();
         String[] blockedPathSegments = {
-            "whatsapp", "com.whatsapp", "voice notes", "voicenotes",
-            "telegram", "discord", "viber", "wechat", "signal", "/line/",
-            "ringtones", "notifications", "alarms", "recordings",
-            "callrecord", "/call/", "sound_recorder", "voice_recorder", "voicerecorder",
+            "whatsapp", "com.whatsapp", "com.whatsapp.w4b", "whatsapp business",
+            "voice notes", "voicenotes", "telegram", "discord", "viber", "wechat", "signal", "/line/",
+            "ringtones", "notifications", "alarms", "recordings", "miui/sound_recorder", "/record/",
+            "callrecord", "callrecordings", "call_rec", "/call/", "sound_recorder", "voice_recorder",
+            "voicerecorder", "audiorecorder", "screenrecorder", "snaptube/.cache",
             "/android/media/", "/android/data/", "/android/obb/", "/system/", "/cache/"
         };
         for (String seg : blockedPathSegments) {
@@ -95,6 +96,9 @@ public class DeviceAudioPlugin extends Plugin {
         }
         if (lowerName.endsWith(".amr") || lowerName.endsWith(".3gp") ||
             lowerName.endsWith(".awb") || lowerName.endsWith(".m4r")) {
+            return true;
+        }
+        if (lowerName.matches("^(ptt|aud)-\\d{8}-wa\\d+.*")) {
             return true;
         }
         if ((lowerName.startsWith("ptt-") || lowerName.startsWith("aud-")) &&
@@ -269,7 +273,7 @@ public class DeviceAudioPlugin extends Plugin {
                 intent.putExtra(PlaybackKeepAliveService.EXTRA_TITLE, title);
                 intent.putExtra(PlaybackKeepAliveService.EXTRA_ARTIST, artist);
                 ContextCompat.startForegroundService(ctx, intent);
-            } else if (PlaybackKeepAliveService.isRunning) {
+            } else {
                 ctx.stopService(intent);
             }
         } catch (Exception ignored) {

@@ -531,7 +531,7 @@ export const AudioFxPanel: React.FC<AudioFxPanelProps> = ({
                 value={preamp}
                 onChange={(e) => onChangePreamp(parseFloat(e.target.value))}
                 aria-label="Preamp Gain"
-                className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
+                className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize touch-none"
                 style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
               />
             </div>
@@ -584,7 +584,7 @@ export const AudioFxPanel: React.FC<AudioFxPanelProps> = ({
                     value={band.gain}
                     onChange={(e) => onChangeBand(idx, parseFloat(e.target.value))}
                     aria-label={`${band.label} Gain`}
-                    className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize touch-none"
                     style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
                   />
                 </div>

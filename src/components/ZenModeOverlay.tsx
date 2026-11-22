@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useDragControls } from 'motion/react';
 import {
   CaretDown,
@@ -119,6 +119,9 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
   const [mobileTab, setMobileTab] = useState<'player' | 'lyrics' | 'queue'>('player');
   const [hoverSeek, setHoverSeek] = useState<{ pct: number; time: number } | null>(null);
   const dragControls = useDragControls();
+  const didDragRef = useRef(false);
+  const touchSeekRef = useRef<number | null>(null);
+  const lastTouchSeekAtRef = useRef(0);
 
   useEffect(() => {
     if (!open) {
@@ -156,12 +159,20 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
           dragListener={false}
           dragConstraints={{ top: 0, bottom: 0 }}
           dragElastic={{ top: 0, bottom: 0.7 }}
+          onDragStart={() => {
+            didDragRef.current = false;
+          }}
+          onDrag={(_, info) => {
+            if (Math.abs(info.offset.y) > 8) {
+              didDragRef.current = true;
+            }
+          }}
           onDragEnd={(_, info) => {
             if (info.offset.y > 110 || info.velocity.y > 420) {
               onClose();
             }
           }}
-          className="fixed inset-0 z-40 bg-[#070709] border-t border-white/10 shadow-[0_-24px_64px_rgba(0,0,0,0.85)] flex flex-col justify-between p-6 md:p-10 pt-14 overflow-hidden will-change-transform"
+          className="fixed inset-0 z-40 bg-[#070709] border-t border-white/10 shadow-[0_-24px_64px_rgba(0,0,0,0.85)] flex flex-col justify-between px-5 py-4 md:p-10 pt-10 md:pt-14 overflow-hidden will-change-transform"
         >
           {/* Ambient radial accent glow behind deferred WebGL layer */}
           <div
@@ -193,7 +204,13 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
           <button
             type="button"
             onPointerDown={(e) => dragControls.start(e)}
-            onClick={onClose}
+            onClick={() => {
+              if (didDragRef.current) {
+                didDragRef.current = false;
+                return;
+              }
+              onClose();
+            }}
             aria-label="Tarik ke bawah atau klik untuk menutup detail lagu"
             title="Tarik ke bawah / Klik untuk tutup (Esc)"
             className="absolute top-3 left-1/2 -translate-x-1/2 z-20 py-2 px-8 group cursor-grab active:cursor-grabbing touch-none focus:outline-none"
@@ -289,7 +306,7 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
                   isPlaying={isPlaying}
                   tuner={tuner}
                   getFrequencyData={getFrequencyData}
-                  className="w-56 h-56 sm:w-72 sm:h-72 lg:w-80 lg:h-80 rounded-2xl shadow-2xl"
+                  className="w-52 h-52 sm:w-72 sm:h-72 lg:w-80 lg:h-80 rounded-2xl shadow-2xl"
                 />
               </button>
 
@@ -392,7 +409,7 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
                 accentColor={accent}
                 getFrequencyData={getFrequencyData}
                 getWaveformData={getWaveformData}
-                height={80}
+                height={64}
               />
             </button>
           </div>
@@ -413,49 +430,59 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
                   if (!duration || !e.touches[0]) return;
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
-                  setHoverSeek({ pct: ratio * 100, time: ratio * duration });
+                  const target = ratio * duration;
+                  touchSeekRef.current = target;
+                  setHoverSeek({ pct: ratio * 100, time: target });
                 }}
                 onTouchMove={(e) => {
                   if (!duration || !e.touches[0]) return;
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
-                  setHoverSeek({ pct: ratio * 100, time: ratio * duration });
+                  const target = ratio * duration;
+                  touchSeekRef.current = target;
+                  setHoverSeek({ pct: ratio * 100, time: target });
                 }}
                 onTouchEnd={() => {
-                  if (hoverSeek && duration) {
-                    onSeek(hoverSeek.time);
-                  }
+                  const target = touchSeekRef.current;
+                  touchSeekRef.current = null;
                   setHoverSeek(null);
+                  lastTouchSeekAtRef.current = Date.now();
+                  if (target !== null && duration) {
+                    onSeek(target);
+                  }
                 }}
                 onClick={(e) => {
                   if (!duration) return;
+                  if (Date.now() - lastTouchSeekAtRef.current < 450) return;
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                   onSeek(ratio * duration);
                 }}
-                className="relative flex-1 h-3 lg:h-2 rounded-sm bg-white/15 cursor-pointer group touch-none flex items-center"
+                className="relative flex-1 py-2 -my-2 cursor-pointer group touch-none flex items-center"
               >
-                {hoverSeek && (
+                <div className="relative w-full h-2.5 lg:h-2 rounded-sm bg-white/15 flex items-center">
+                  {hoverSeek && (
+                    <div
+                      className="absolute -top-7 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-900/95 border border-white/20 font-mono text-[10px] text-white pointer-events-none shadow-md tabular-nums"
+                      style={{ left: `${hoverSeek.pct}%` }}
+                    >
+                      {formatTime(hoverSeek.time)}
+                    </div>
+                  )}
+                  {hoverSeek && (
+                    <div
+                      className="absolute inset-y-0 left-0 bg-white/25 rounded-sm pointer-events-none"
+                      style={{ width: `${hoverSeek.pct}%` }}
+                    />
+                  )}
                   <div
-                    className="absolute -top-7 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-900/95 border border-white/20 font-mono text-[10px] text-white pointer-events-none shadow-md tabular-nums"
-                    style={{ left: `${hoverSeek.pct}%` }}
-                  >
-                    {formatTime(hoverSeek.time)}
-                  </div>
-                )}
-                {hoverSeek && (
-                  <div
-                    className="absolute inset-y-0 left-0 bg-white/25 rounded-sm pointer-events-none"
-                    style={{ width: `${hoverSeek.pct}%` }}
+                    className="relative h-full rounded-sm transition-all duration-100"
+                    style={{
+                      width: `${progressPct}%`,
+                      backgroundColor: `rgb(${accent.join(',')})`,
+                    }}
                   />
-                )}
-                <div
-                  className="relative h-full rounded-sm transition-all duration-100"
-                  style={{
-                    width: `${progressPct}%`,
-                    backgroundColor: `rgb(${accent.join(',')})`,
-                  }}
-                />
+                </div>
               </div>
               <span className="tabular-nums w-11">{formatTime(duration)}</span>
             </div>

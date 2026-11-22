@@ -958,12 +958,21 @@ export function App() {
         return;
       }
       if (isAndroidApp && bundledLib.playlists.length > 0) {
+        const seedFlagKey = 'monolith_android_bundled_seeded_v1';
+        let alreadySeeded = false;
+        try {
+          alreadySeeded = localStorage.getItem(seedFlagKey) === '1';
+        } catch {
+          alreadySeeded = false;
+        }
         const staleMsgRe =
           /^pl-android-folder-.*(whatsapp|voice|ptt|record|alarm|ringtone|notification|telegram)/i;
-        setPlaylists((prev) => {
-          const cleaned = prev.filter(
-            (p) => !isUntouchedDefaultPlaylist(p) && !staleMsgRe.test(p.id)
+        const mergeSeed = (prevList: Playlist[]): Playlist[] => {
+          const seedNow = !alreadySeeded || hasOnlyDefaultPlaylists(prevList);
+          const cleaned = prevList.filter(
+            (p) => (!seedNow || !isUntouchedDefaultPlaylist(p)) && !staleMsgRe.test(p.id)
           );
+          if (!seedNow) return cleaned;
           const merged = [...cleaned];
           for (const bpl of bundledLib.playlists) {
             const bListId = listIdOf(bpl.source);
@@ -987,8 +996,16 @@ export function App() {
             }
           }
           return merged.length > 0 ? merged : bundledLib.playlists;
-        });
-        if (bundledLib.likedKeys.length > 0) {
+        };
+        const syncNext = mergeSeed(playlistsRef.current);
+        playlistsRef.current = syncNext;
+        setPlaylists((prev) => mergeSeed(prev));
+        try {
+          localStorage.setItem(seedFlagKey, '1');
+        } catch {
+          // ignore storage errors
+        }
+        if (!alreadySeeded && bundledLib.likedKeys.length > 0) {
           setLikedKeys((prev) =>
             prev.length === 0 ? bundledLib.likedKeys : prev
           );
@@ -2443,7 +2460,7 @@ export function App() {
               ) : (
                 <div className="space-y-5">
                   {/* Mobile Nav Pills */}
-                  <div className="flex md:hidden items-center gap-2 overflow-x-auto pb-1">
+                  <div className="flex md:hidden items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
                     {[
                       { id: 'library' as const, label: 'Home' },
                       { id: 'albums' as const, label: 'Albums' },
@@ -2459,7 +2476,7 @@ export function App() {
                           setAlbumFilter(null);
                           setArtistFilter(null);
                         }}
-                        className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap ${
+                        className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap shrink-0 ${
                           navSection === n.id && !albumFilter && !artistFilter
                             ? 'bg-white text-zinc-950'
                             : 'bg-white/10 text-zinc-200'
@@ -2477,7 +2494,7 @@ export function App() {
                           setAlbumFilter(null);
                           setArtistFilter(null);
                         }}
-                        className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap ${
+                        className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap shrink-0 ${
                           navSection === 'playlist' && activePlaylistId === pl.id
                             ? 'bg-white text-zinc-950'
                             : 'bg-white/10 text-zinc-200'
@@ -2561,7 +2578,7 @@ export function App() {
                           </div>
                         )}
 
-                        <div className="relative z-10 flex-1 min-w-0 text-center sm:text-left space-y-2.5">
+                        <div className="relative z-10 w-full flex-1 min-w-0 text-center sm:text-left space-y-2.5">
                           <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap">
                             <span className="font-mono text-[10px] tracking-[0.16em] uppercase px-2.5 py-0.5 rounded-full bg-white/10 border border-white/10 text-zinc-200">
                               {currentTrack
@@ -3032,8 +3049,14 @@ export function App() {
                           </div>
                         ) : (
                           <div className="smoked-glass rounded-2xl p-2 space-y-1">
-                            <div className="flex items-center gap-3 px-3 py-1.5 border-b border-white/[0.06] font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                              <span className="w-4 shrink-0" />
+                            <div className="flex items-center gap-2 sm:gap-3 px-2 sm:px-3 py-1.5 border-b border-white/[0.06] font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                              <span
+                                className={
+                                  selectMode || selectedTrackIds.length > 0
+                                    ? 'w-4 shrink-0'
+                                    : 'hidden sm:block w-4 shrink-0'
+                                }
+                              />
                               <span className="w-6 text-center shrink-0">#</span>
                               <span className="flex-1 min-w-0">Title</span>
                               <span className="hidden md:block text-right">Album · Fmt</span>
@@ -3057,7 +3080,7 @@ export function App() {
                                       );
                                     }
                                   }}
-                                  className={`group flex items-center gap-3 px-3 py-2 rounded-xl transition cursor-pointer ${
+                                  className={`group flex items-center gap-2 sm:gap-3 px-2 sm:px-3 py-2 rounded-xl transition cursor-pointer ${
                                     isSelected
                                       ? 'bg-white/[0.14] border border-white/25'
                                       : isCurrent
@@ -3071,7 +3094,11 @@ export function App() {
                                       e.stopPropagation();
                                       toggleSelectTrack(track.id);
                                     }}
-                                    className="shrink-0"
+                                    className={
+                                      selectMode || selectedTrackIds.length > 0
+                                        ? 'shrink-0'
+                                        : 'hidden sm:block shrink-0'
+                                    }
                                   >
                                     <button
                                       type="button"
@@ -3159,7 +3186,7 @@ export function App() {
                                         engine.enqueueTrack(track.id);
                                         showToast(`Queued "${track.title}"`);
                                       }}
-                                      className="p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-white transition opacity-0 group-hover:opacity-100"
+                                      className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-white transition opacity-0 group-hover:opacity-100"
                                       title="Add to Queue"
                                     >
                                       <Queue size={14} />
@@ -3167,7 +3194,7 @@ export function App() {
 
                                     <button
                                       onClick={() => setEditingTrack(track)}
-                                      className="p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-white transition opacity-0 group-hover:opacity-100"
+                                      className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-white transition opacity-0 group-hover:opacity-100"
                                       title="Edit track info"
                                     >
                                       <PencilSimple size={14} />
@@ -3197,14 +3224,47 @@ export function App() {
                                             k === track.key ? null : track.key
                                           )
                                         }
-                                        className="p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-zinc-200 transition opacity-0 group-hover:opacity-100"
+                                        className="p-1.5 rounded-full hover:bg-white/10 text-zinc-400 sm:text-zinc-500 hover:text-zinc-200 transition opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                                         title="Add to playlist"
                                       >
                                         <ListPlus size={14} />
                                       </button>
 
                                       {playlistMenuTrackKey === track.key && (
-                                        <div className="absolute right-0 top-8 z-30 w-44 smoked-glass-elevated rounded-xl p-1.5 space-y-0.5">
+                                        <div className="absolute right-0 top-8 z-30 w-48 smoked-glass-elevated rounded-xl p-1.5 space-y-0.5">
+                                          <div className="sm:hidden border-b border-white/10 pb-1 mb-1 space-y-0.5">
+                                            <button
+                                              onClick={() => {
+                                                engine.enqueueTrack(track.id);
+                                                showToast(`Queued "${track.title}"`);
+                                                setPlaylistMenuTrackKey(null);
+                                              }}
+                                              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-xs flex items-center gap-2 text-zinc-200"
+                                            >
+                                              <Queue size={13} />
+                                              <span>Add to Queue</span>
+                                            </button>
+                                            <button
+                                              onClick={() => {
+                                                setEditingTrack(track);
+                                                setPlaylistMenuTrackKey(null);
+                                              }}
+                                              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-xs flex items-center gap-2 text-zinc-200"
+                                            >
+                                              <PencilSimple size={13} />
+                                              <span>Edit Track Info</span>
+                                            </button>
+                                            <button
+                                              onClick={() => {
+                                                requestDeleteTracks([track]);
+                                                setPlaylistMenuTrackKey(null);
+                                              }}
+                                              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-red-500/15 text-xs flex items-center gap-2 text-red-300"
+                                            >
+                                              <Trash size={13} />
+                                              <span>Delete Track</span>
+                                            </button>
+                                          </div>
                                           {playlists.map((pl) => {
                                             const inPl = pl.trackKeys.includes(track.key);
                                             return (
@@ -3227,7 +3287,7 @@ export function App() {
 
                                     <button
                                       onClick={() => requestDeleteTracks([track])}
-                                      className="p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-red-400 transition opacity-0 group-hover:opacity-100"
+                                      className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-white/10 text-zinc-500 hover:text-red-400 transition opacity-0 group-hover:opacity-100"
                                       title="Delete track"
                                     >
                                       <Trash size={14} />

@@ -93,6 +93,7 @@ export function useAudioEngine({
   const autoCrossfadedSrcRef = useRef<string | null>(null);
   const xfadeStopTimerRef = useRef<number | null>(null);
   const loadedTrackIdRef = useRef<string | null>(null);
+  const playReqIdRef = useRef(0);
   const blobCacheRef = useRef<Map<string, string>>(new Map());
   const recentRadioIdsRef = useRef<string[]>([]);
   const lastPositionSyncRef = useRef(0);
@@ -129,11 +130,20 @@ export function useAudioEngine({
       const blobUrl = URL.createObjectURL(blob);
       blobCacheRef.current.set(track.id, blobUrl);
       while (blobCacheRef.current.size > 3) {
-        const oldestKey = blobCacheRef.current.keys().next().value;
-        if (!oldestKey) break;
-        const oldestUrl = blobCacheRef.current.get(oldestKey);
-        blobCacheRef.current.delete(oldestKey);
-        if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        const activeSrcs = new Set(
+          [audioRef.current?.src, xfadeAudioRef.current?.src].filter(Boolean)
+        );
+        let evictKey: string | undefined;
+        for (const [k, url] of blobCacheRef.current.entries()) {
+          if (!activeSrcs.has(url)) {
+            evictKey = k;
+            break;
+          }
+        }
+        if (!evictKey) break;
+        const evictUrl = blobCacheRef.current.get(evictKey);
+        blobCacheRef.current.delete(evictKey);
+        if (evictUrl) URL.revokeObjectURL(evictUrl);
       }
       return blobUrl;
     } catch {
@@ -523,12 +533,31 @@ export function useAudioEngine({
     [audioFx.preservesPitch, muted, volume]
   );
 
+  const pauseAllAudio = useCallback(() => {
+    playReqIdRef.current += 1;
+    audioRef.current?.pause();
+    xfadeAudioRef.current?.pause();
+    if (xfadeStopTimerRef.current) {
+      window.clearTimeout(xfadeStopTimerRef.current);
+      xfadeStopTimerRef.current = null;
+    }
+    if (ctxRef.current && mainGainRef.current) {
+      mainGainRef.current.gain.cancelScheduledValues(ctxRef.current.currentTime);
+      mainGainRef.current.gain.setValueAtTime(1, ctxRef.current.currentTime);
+    }
+    setIsPlaying(false);
+  }, []);
+
   const playTrack = useCallback(
     async (track: Track) => {
       const audio = audioRef.current;
       if (!audio) return;
+      const reqId = ++playReqIdRef.current;
       ensureAudioGraph();
       clearPendingSeek();
+
+      const playableUrl = await resolvePlayableUrl(track);
+      if (reqId !== playReqIdRef.current) return;
 
       const ctx = ctxRef.current;
       const mGain = mainGainRef.current;
@@ -541,7 +570,6 @@ export function useAudioEngine({
         overlapDur > 0 ? startOutgoingOverlap(overlapDur) : false;
 
       autoCrossfadedSrcRef.current = null;
-      const playableUrl = await resolvePlayableUrl(track);
 
       if (loadedTrackIdRef.current !== track.id || !audio.src) {
         loadedTrackIdRef.current = track.id;
@@ -571,6 +599,11 @@ export function useAudioEngine({
       onTrackStarted?.(track);
       try {
         await audio.play();
+        if (reqId !== playReqIdRef.current) {
+          audio.pause();
+          setIsPlaying(false);
+          return;
+        }
         setIsPlaying(true);
         if (ctx && mGain && didOverlap) {
           mGain.gain.cancelScheduledValues(ctx.currentTime);
@@ -582,6 +615,7 @@ export function useAudioEngine({
           mGain.gain.cancelScheduledValues(ctx.currentTime);
           mGain.gain.setValueAtTime(1, ctx.currentTime);
         }
+        if (reqId !== playReqIdRef.current) return;
         setIsPlaying(false);
         onPlaybackError?.(track);
       }
@@ -605,13 +639,7 @@ export function useAudioEngine({
     if (!audio) return;
 
     if (!audio.paused) {
-      audio.pause();
-      xfadeAudioRef.current?.pause();
-      if (xfadeStopTimerRef.current) {
-        window.clearTimeout(xfadeStopTimerRef.current);
-        xfadeStopTimerRef.current = null;
-      }
-      setIsPlaying(false);
+      pauseAllAudio();
       return;
     }
 
@@ -621,10 +649,12 @@ export function useAudioEngine({
     }
     if (!currentTrack) return;
 
+    const reqId = ++playReqIdRef.current;
     ensureAudioGraph();
     if (loadedTrackIdRef.current !== currentTrack.id || !audio.src) {
       clearPendingSeek();
       const playableUrl = await resolvePlayableUrl(currentTrack);
+      if (reqId !== playReqIdRef.current) return;
       loadedTrackIdRef.current = currentTrack.id;
       audio.src = playableUrl;
       audio.load();
@@ -632,12 +662,19 @@ export function useAudioEngine({
 
     try {
       await audio.play();
+      if (reqId !== playReqIdRef.current) {
+        audio.pause();
+        setIsPlaying(false);
+        return;
+      }
       setIsPlaying(true);
     } catch {
+      if (reqId !== playReqIdRef.current) return;
       setIsPlaying(false);
       onPlaybackError?.(currentTrack);
     }
   }, [
+    pauseAllAudio,
     currentTrack,
     tracks,
     playTrack,
@@ -661,6 +698,7 @@ export function useAudioEngine({
   const loadPaused = useCallback((track: Track, timeSec: number) => {
     const audio = audioRef.current;
     if (!audio) return;
+    playReqIdRef.current += 1;
     clearPendingSeek();
     let aborted = false;
     audio.pause();
@@ -837,27 +875,32 @@ export function useAudioEngine({
 
   useEffect(() => {
     if (!('mediaSession' in navigator) || !currentTrack) return;
+    let artworkSrc = new URL('/icon.svg', window.location.href).href;
+    let artworkType = 'image/svg+xml';
+    if (currentTrack.coverUrl) {
+      try {
+        artworkSrc = new URL(currentTrack.coverUrl, window.location.href).href;
+        const lower = artworkSrc.toLowerCase();
+        artworkType =
+          lower.includes('image/jpeg') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : 'image/png';
+      } catch {
+        artworkSrc = currentTrack.coverUrl;
+        artworkType = 'image/jpeg';
+      }
+    }
     navigator.mediaSession.metadata = new MediaMetadata({
       title: currentTrack.title,
       artist: currentTrack.artist,
       album: currentTrack.album,
-      artwork: currentTrack.coverUrl
-        ? [{ src: currentTrack.coverUrl, sizes: '512x512', type: 'image/png' }]
-        : [{ src: '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }],
+      artwork: [{ src: artworkSrc, sizes: '512x512', type: artworkType }],
     });
 
     navigator.mediaSession.setActionHandler('play', () => {
       if (audioRef.current?.paused !== false) void togglePlay();
     });
-    navigator.mediaSession.setActionHandler('pause', () => {
-      audioRef.current?.pause();
-      xfadeAudioRef.current?.pause();
-      if (xfadeStopTimerRef.current) {
-        window.clearTimeout(xfadeStopTimerRef.current);
-        xfadeStopTimerRef.current = null;
-      }
-      setIsPlaying(false);
-    });
+    navigator.mediaSession.setActionHandler('pause', pauseAllAudio);
     navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
     navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
     navigator.mediaSession.setActionHandler('seekbackward', (details) => {
@@ -869,10 +912,9 @@ export function useAudioEngine({
       seek((audioRef.current?.currentTime ?? 0) + offset);
     });
     navigator.mediaSession.setActionHandler('stop', () => {
+      pauseAllAudio();
       if (audioRef.current) {
-        audioRef.current.pause();
         audioRef.current.currentTime = 0;
-        setIsPlaying(false);
         setCurrentTime(0);
       }
     });
@@ -881,7 +923,7 @@ export function useAudioEngine({
         seek(details.seekTime);
       }
     });
-  }, [currentTrack, togglePlay, prevTrack, nextTrack, seek]);
+  }, [currentTrack, togglePlay, pauseAllAudio, prevTrack, nextTrack, seek]);
 
   // Queue helpers
   const enqueueTrack = useCallback((trackId: string) => {

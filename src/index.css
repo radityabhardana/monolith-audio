@@ -216,3 +216,12 @@ input[type="range"].clean-range::-moz-range-thumb {
     height: 18px;
   }
 }
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
