@@ -11,6 +11,7 @@
 
 * {
   box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
 html,
@@ -23,6 +24,8 @@ body,
   background-color: #09090b;
   color: #f4f4f5;
   font-family: var(--font-sans);
+  overscroll-behavior: none;
+  touch-action: manipulation;
 }
 
 html {
@@ -197,4 +200,19 @@ input[type="range"].clean-range::-moz-range-thumb {
   border-radius: 9999px;
   background: #ffffff;
   box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.75);
+}
+
+@media (pointer: coarse) {
+  input[type="range"].clean-range {
+    height: 24px;
+  }
+  input[type="range"].clean-range::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
+    margin-top: -7px;
+  }
+  input[type="range"].clean-range::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+  }
 }

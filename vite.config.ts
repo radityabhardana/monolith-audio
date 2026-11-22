@@ -3,9 +3,12 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import {
   closeSync,
+  copyFileSync,
   createReadStream,
   existsSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
@@ -584,8 +587,41 @@ function playlistBridge(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), tailwindcss(), playlistBridge()],
-  // downloader writes these on every sync; a Vite full-reload would reset the UI
-  server: { watch: { ignored: ['**/public/inbox/**', '**/scripts/**'] } },
+function copyAndroidPublic(): Plugin {
+  return {
+    name: 'copy-android-public',
+    writeBundle(options) {
+      const outDir = options.dir ? resolve(options.dir) : resolve(process.cwd(), 'dist');
+      const publicDir = resolve(process.cwd(), 'public');
+      if (!existsSync(publicDir)) return;
+      mkdirSync(outDir, { recursive: true });
+      for (const entry of readdirSync(publicDir, { withFileTypes: true })) {
+        if (entry.name === 'inbox') continue;
+        const src = resolve(publicDir, entry.name);
+        const dest = resolve(outDir, entry.name);
+        if (entry.isFile()) {
+          copyFileSync(src, dest);
+        }
+      }
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => {
+  const isAndroid = mode === 'android';
+  return {
+    plugins: isAndroid
+      ? [react(), tailwindcss(), copyAndroidPublic()]
+      : [react(), tailwindcss(), playlistBridge()],
+    ...(isAndroid
+      ? {
+          build: {
+            copyPublicDir: false,
+            emptyOutDir: true,
+          },
+        }
+      : {}),
+    // downloader writes these on every sync; a Vite full-reload would reset the UI
+    server: { watch: { ignored: ['**/public/inbox/**', '**/scripts/**'] } },
+  };
 });

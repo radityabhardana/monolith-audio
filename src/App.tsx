@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowsClockwise,
   Broadcast,
   Browsers,
   Check,
@@ -67,6 +68,13 @@ import {
   VisualizerMode,
 } from './types/music';
 import { fetchInboxManifest, listIdOf, syncInbox } from './utils/inboxSync';
+import {
+  initAndroidSystemUI,
+  isNativeAndroid,
+  registerAndroidBackButton,
+  scanDeviceAudio,
+  updateNativeAudioState,
+} from './utils/nativeAndroid';
 import {
   collectDroppedItems,
   ImportedFileItem,
@@ -205,6 +213,11 @@ export function App() {
     onConfirm: () => void;
     onSecondaryConfirm?: () => void;
   } | null>(null);
+
+  const isAndroidApp = useMemo(() => isNativeAndroid(), []);
+  const [mobilePlaylistsOpen, setMobilePlaylistsOpen] = useState(false);
+  const [scanningDevice, setScanningDevice] = useState(false);
+  const extractedAccentRef = useRef<Set<string>>(new Set());
 
   const [isDragging, setIsDragging] = useState(false);
   const [importingCount, setImportingCount] = useState(0);
@@ -708,14 +721,112 @@ export function App() {
     [showToast]
   );
 
+  const handleScanDeviceMusic = useCallback(
+    async (requestPermission = true) => {
+      if (!isAndroidApp || scanningDevice) return;
+      setScanningDevice(true);
+      try {
+        const res = await scanDeviceAudio(requestPermission);
+        if (!res.granted) {
+          showToast('Izin akses audio ditolak — aktifkan izin Musik & Audio di Pengaturan');
+          return;
+        }
+        if (res.tracks.length === 0) {
+          showToast('Tidak ada file audio ditemukan di penyimpanan HP');
+          return;
+        }
+        setTracks((prev) => {
+          const map = new Map(prev.map((t) => [t.key, t]));
+          const added: Track[] = [];
+          for (const t of res.tracks) {
+            if (!map.has(t.key)) {
+              added.push(t);
+            }
+          }
+          const validDeviceKeys = new Set(res.tracks.map((t) => t.key));
+          const updatedPrev = prev.map((existing) => {
+            if (!existing.key.startsWith('android::')) return existing;
+            const fresh = res.tracks.find((r) => r.key === existing.key);
+            if (!fresh) return existing;
+            return {
+              ...existing,
+              fileUrl: fresh.fileUrl,
+              coverUrl: fresh.coverUrl ?? existing.coverUrl,
+              duration: fresh.duration || existing.duration,
+            };
+          });
+          return [
+            ...added,
+            ...updatedPrev.filter(
+              (t) => !t.key.startsWith('android::') || validDeviceKeys.has(t.key)
+            ),
+          ];
+        });
+        setCurrentTrackId((prev) => prev ?? res.tracks[0]?.id ?? null);
+        if (res.folderPlaylists.length > 0) {
+          setPlaylists((prev) => {
+            const byId = new Map(prev.map((p) => [p.id, p]));
+            const base = prev.filter((p) => !isUntouchedDefaultPlaylist(p));
+            const next = [...base];
+            for (const fpl of res.folderPlaylists) {
+              const existing = byId.get(fpl.id);
+              if (existing) {
+                const merged = Array.from(new Set([...existing.trackKeys, ...fpl.trackKeys]));
+                const idx = next.findIndex((x) => x.id === fpl.id);
+                if (idx !== -1) next[idx] = { ...next[idx], trackKeys: merged };
+              } else if (hasOnlyDefaultPlaylists(prev)) {
+                next.push(fpl);
+              }
+            }
+            return next.length > 0 ? next : prev;
+          });
+        }
+        showToast(`${res.tracks.length} lagu ditemukan dari penyimpanan HP`);
+      } finally {
+        setScanningDevice(false);
+      }
+    },
+    [isAndroidApp, scanningDevice, showToast]
+  );
+
+  useEffect(() => {
+    void initAndroidSystemUI();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      !isAndroidApp ||
+      !currentTrack?.coverUrl ||
+      !currentTrack.key.startsWith('android::') ||
+      extractedAccentRef.current.has(currentTrack.key)
+    ) {
+      return;
+    }
+    extractedAccentRef.current.add(currentTrack.key);
+    void extractDominantColor(currentTrack.coverUrl)
+      .then((rgb) => {
+        if (cancelled) return;
+        setTracks((prev) =>
+          prev.map((t) => (t.key === currentTrack.key ? { ...t, accentColor: rgb } : t))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isAndroidApp, currentTrack?.key, currentTrack?.coverUrl]);
+
   useEffect(() => {
     let cancelled = false;
     setLibraryLoading(true);
     const init = async () => {
-      const [diskState, diskPlayback] = await Promise.all([
-        loadDiskPreferences(),
-        loadDiskPlayback(),
-      ]);
+      const [diskState, diskPlayback] = isAndroidApp
+        ? [
+            { available: false, exists: false, prefs: null },
+            { playback: null },
+          ]
+        : await Promise.all([loadDiskPreferences(), loadDiskPlayback()]);
       if (cancelled) return;
 
       diskAvailableRef.current = diskState.available;
@@ -794,7 +905,7 @@ export function App() {
       }
 
       const combined = restored.filter((t): t is Track => t !== null);
-      const manifest = await fetchInboxManifest();
+      const manifest = isAndroidApp ? [] : await fetchInboxManifest();
       if (cancelled) {
         for (const t of combined) revokeTrackUrls(t);
         return;
@@ -817,19 +928,27 @@ export function App() {
         if (existing.has(t.key)) kept.push(t);
         else revokeTrackUrls(t);
       }
-      const synced = await syncInbox(
-        existing,
-        buildTrackFromFile,
-        () => cancelled
-      );
+      const synced = isAndroidApp
+        ? []
+        : await syncInbox(existing, buildTrackFromFile, () => cancelled);
+      const androidScan = isAndroidApp
+        ? await scanDeviceAudio(false)
+        : { granted: false, tracks: [] as Track[], folderPlaylists: [] as Playlist[] };
       if (cancelled) {
         for (const t of kept) revokeTrackUrls(t);
         for (const t of synced) revokeTrackUrls(t);
         return;
       }
+      if (isAndroidApp && androidScan.folderPlaylists.length > 0) {
+        setPlaylists((prev) =>
+          hasOnlyDefaultPlaylists(prev) ? androidScan.folderPlaylists : prev
+        );
+      }
+      const keptKeys = new Set(kept.map((t) => t.key));
+      const uniqueAndroidTracks = androidScan.tracks.filter((t) => !keptKeys.has(t.key));
       // the manifest carries the real titles from YouTube, so they survive a
       // reload even when the id3 tags come back empty
-      const all = [...synced, ...kept].map((track) => {
+      const all = [...synced, ...uniqueAndroidTracks, ...kept].map((track) => {
         const entry = manifestByKey.get(track.key);
         if (!entry) return track;
         return {
@@ -948,7 +1067,66 @@ export function App() {
     buildTrackFromFile,
     initialHasLocalPrefs,
     initialPrefs,
+    isAndroidApp,
     showToast,
+  ]);
+
+  useEffect(() => {
+    updateNativeAudioState(engine.isPlaying, currentTrack?.title, currentTrack?.artist);
+  }, [engine.isPlaying, currentTrack?.title, currentTrack?.artist]);
+
+  useEffect(() => {
+    return registerAndroidBackButton(() => {
+      if (confirmDialog) {
+        setConfirmDialog(null);
+        return true;
+      }
+      if (paletteOpen) {
+        setPaletteOpen(false);
+        return true;
+      }
+      if (editingTrack) {
+        setEditingTrack(null);
+        return true;
+      }
+      if (importModalOpen) {
+        setImportModalOpen(false);
+        return true;
+      }
+      if (mobilePlaylistsOpen) {
+        setMobilePlaylistsOpen(false);
+        return true;
+      }
+      if (zenOpen) {
+        setZenOpen(false);
+        return true;
+      }
+      if (searchQuery || albumFilter || artistFilter || formatFilter) {
+        setSearchQuery('');
+        setAlbumFilter(null);
+        setArtistFilter(null);
+        setFormatFilter(null);
+        return true;
+      }
+      if (navSection !== 'library') {
+        setNavSection('library');
+        setActivePlaylistId(null);
+        return true;
+      }
+      return false;
+    });
+  }, [
+    confirmDialog,
+    paletteOpen,
+    editingTrack,
+    importModalOpen,
+    mobilePlaylistsOpen,
+    zenOpen,
+    searchQuery,
+    albumFilter,
+    artistFilter,
+    formatFilter,
+    navSection,
   ]);
 
   const ingestImportedItems = useCallback(
@@ -1876,14 +2054,16 @@ export function App() {
                   PLAYLIST
                 </span>
                 <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => setImportModalOpen(true)}
-                    className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 text-red-400 hover:text-red-300 font-mono text-[10px] transition"
-                    title="Import Song / Playlist from YouTube"
-                  >
-                    <YoutubeLogo size={12} weight="fill" />
-                    <span>Import</span>
-                  </button>
+                  {!isAndroidApp && (
+                    <button
+                      onClick={() => setImportModalOpen(true)}
+                      className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 text-red-400 hover:text-red-300 font-mono text-[10px] transition"
+                      title="Import Song / Playlist from YouTube"
+                    >
+                      <YoutubeLogo size={12} weight="fill" />
+                      <span>Import</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => setCreatingPlaylist((c) => !c)}
                     className="p-1 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 transition"
@@ -2046,8 +2226,8 @@ export function App() {
           {/* Right Main Area (Top Nav Bar + Content Grid) */}
           <div className="flex-1 flex flex-col min-w-0 min-h-0">
             {/* Top Header inside Window */}
-            <header className="h-[3.75rem] px-5 flex items-center justify-between gap-3 border-b border-white/[0.06] shrink-0">
-              <div className="flex items-center gap-3.5 min-w-0">
+            <header className="h-[3.5rem] sm:h-[3.75rem] px-3.5 sm:px-5 flex items-center justify-between gap-2.5 sm:gap-3 border-b border-white/[0.06] shrink-0">
+              <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0 flex-1">
                 <button
                   onClick={() => {
                     setNavSection('library');
@@ -2056,7 +2236,21 @@ export function App() {
                     setArtistFilter(null);
                     setFormatFilter(null);
                   }}
-                  className={`text-sm font-medium transition ${
+                  className="md:hidden w-7 h-7 rounded-full flex items-center justify-center text-zinc-950 font-mono text-sm font-bold shrink-0"
+                  style={{ backgroundColor: `rgb(${accent.join(',')})` }}
+                  aria-label="Home"
+                >
+                  ⣿
+                </button>
+                <button
+                  onClick={() => {
+                    setNavSection('library');
+                    setActivePlaylistId(null);
+                    setAlbumFilter(null);
+                    setArtistFilter(null);
+                    setFormatFilter(null);
+                  }}
+                  className={`hidden md:inline text-sm font-medium transition ${
                     navSection === 'library' && !albumFilter && !artistFilter
                       ? 'text-white'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -2066,7 +2260,7 @@ export function App() {
                 </button>
                 <button
                   onClick={() => setNavSection('fx')}
-                  className={`hidden sm:inline text-sm font-medium transition ${
+                  className={`hidden md:inline text-sm font-medium transition ${
                     navSection === 'fx'
                       ? 'text-white'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -2076,7 +2270,7 @@ export function App() {
                 </button>
 
                 {/* Sleek Search Bar */}
-                <div className="relative flex-1 sm:w-44 lg:w-48">
+                <div className="relative flex-1 sm:flex-none sm:w-44 lg:w-48">
                   <MagnifyingGlass
                     size={15}
                     className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none"
@@ -2101,10 +2295,25 @@ export function App() {
               </div>
 
               {(importingCount > 0 ||
+                isAndroidApp ||
                 installPrompt !== null ||
                 engine.sleepRemainingSec !== null ||
                 engine.sleepAfterTrack) && (
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {isAndroidApp && (
+                    <button
+                      onClick={() => void handleScanDeviceMusic(true)}
+                      disabled={scanningDevice}
+                      className="flex md:hidden items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill-btn font-mono text-[11px] text-zinc-100 transition disabled:opacity-50"
+                      title="Scan Musik dari Penyimpanan HP"
+                    >
+                      <ArrowsClockwise
+                        size={13}
+                        className={scanningDevice ? 'animate-spin' : ''}
+                      />
+                      <span>{scanningDevice ? 'Scan…' : 'Scan'}</span>
+                    </button>
+                  )}
                   {installPrompt && (
                     <button
                       onClick={async () => {
@@ -2134,7 +2343,7 @@ export function App() {
                   {(engine.sleepRemainingSec !== null || engine.sleepAfterTrack) && (
                     <button
                       onClick={() => setNavSection('fx')}
-                      className="hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-white/12 border border-white/15 font-mono text-[11px] text-white"
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-white/12 border border-white/15 font-mono text-[11px] text-white"
                       title="Sleep Timer Active"
                     >
                       <Moon size={13} weight="fill" />
@@ -2629,7 +2838,7 @@ export function App() {
                           )}
                         </AnimatePresence>
 
-                        {navSection === 'playlist' && activePlaylist && (
+                        {!isAndroidApp && navSection === 'playlist' && activePlaylist && (
                           <div className="pt-1">
                             <PlaylistSource
                               key={activePlaylist.id}
@@ -2692,20 +2901,40 @@ export function App() {
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                              <button
-                                onClick={() => folderInputRef.current?.click()}
-                                className="group glass-inner-card rounded-xl p-4 text-left hover:border-white/30 transition space-y-2"
-                              >
-                                <div className="w-8 h-8 rounded-lg bg-white/10 border border-white/15 flex items-center justify-center text-white group-hover:scale-105 transition">
-                                  <FolderPlus size={16} />
-                                </div>
-                                <div>
-                                  <p className="text-xs font-semibold text-white">Add Music Folder</p>
-                                  <p className="text-[11px] text-zinc-400 mt-0.5">
-                                    Auto-creates playlists per folder
-                                  </p>
-                                </div>
-                              </button>
+                              {isAndroidApp ? (
+                                <button
+                                  onClick={() => void handleScanDeviceMusic(true)}
+                                  className="group glass-inner-card rounded-xl p-4 text-left hover:border-white/30 transition space-y-2"
+                                >
+                                  <div className="w-8 h-8 rounded-lg bg-white/10 border border-white/15 flex items-center justify-center text-white group-hover:scale-105 transition">
+                                    <ArrowsClockwise
+                                      size={16}
+                                      className={scanningDevice ? 'animate-spin' : ''}
+                                    />
+                                  </div>
+                                  <div>
+                                    <p className="text-xs font-semibold text-white">Scan Musik di HP</p>
+                                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                                      Muat semua MP3, FLAC &amp; audio lokal perangkat
+                                    </p>
+                                  </div>
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => folderInputRef.current?.click()}
+                                  className="group glass-inner-card rounded-xl p-4 text-left hover:border-white/30 transition space-y-2"
+                                >
+                                  <div className="w-8 h-8 rounded-lg bg-white/10 border border-white/15 flex items-center justify-center text-white group-hover:scale-105 transition">
+                                    <FolderPlus size={16} />
+                                  </div>
+                                  <div>
+                                    <p className="text-xs font-semibold text-white">Add Music Folder</p>
+                                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                                      Auto-creates playlists per folder
+                                    </p>
+                                  </div>
+                                </button>
+                              )}
 
                               <button
                                 onClick={() => filesInputRef.current?.click()}
@@ -3367,7 +3596,7 @@ export function App() {
             if ((event.target as HTMLElement).closest('button, a, input, [data-seek]')) return;
             setZenOpen(true);
           }}
-          className="relative h-[4.85rem] shrink-0 bg-[#09090d]/82 backdrop-blur-2xl border-t border-white/[0.1] shadow-[0_-12px_36px_rgba(0,0,0,0.55)] px-5 flex items-center justify-between gap-4 cursor-pointer"
+          className="relative h-[4.35rem] sm:h-[4.85rem] shrink-0 bg-[#09090d]/82 backdrop-blur-2xl border-t border-white/[0.1] shadow-[0_-12px_36px_rgba(0,0,0,0.55)] px-3.5 sm:px-5 flex items-center justify-between gap-3 sm:gap-4 cursor-pointer"
         >
           {/* Interactive Full-Width Top Progress Strip */}
           <div
@@ -3420,8 +3649,8 @@ export function App() {
             />
           </div>
 
-          {/* Left: Track Identity */}
-          <div className="flex items-center gap-3 min-w-0 w-1/3">
+          {/* Left: Track Identity (always visible on mobile & desktop) */}
+          <div className="flex items-center gap-3 min-w-0 flex-1 sm:flex-none sm:w-1/3">
             <CoverArtRenderer
               coverUrl={currentTrack?.coverUrl ?? null}
               title={currentTrack?.title ?? 'No track'}
@@ -3429,14 +3658,14 @@ export function App() {
               accentColor={accent}
               tuner={initialPrefs.asciiTuner}
               size={44}
-              className="w-11 h-11 rounded-xl shrink-0"
+              className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl shrink-0"
             />
-            <div className="min-w-0 hidden sm:block">
+            <div className="min-w-0 flex-1">
               <p className="text-sm font-semibold text-white truncate">
                 {currentTrack?.title ?? 'Ready to play'}
               </p>
               <p className="text-xs text-zinc-400 truncate">
-                {currentTrack?.artist ?? 'Drop local audio'}
+                {currentTrack?.artist ?? (isAndroidApp ? 'Tap Scan to load music' : 'Drop local audio')}
               </p>
             </div>
             {currentTrack && (
@@ -3457,12 +3686,49 @@ export function App() {
                     className={currentTrack.liked ? '' : 'text-zinc-400'}
                   />
                 </button>
-                </div>
+              </div>
             )}
           </div>
 
-          {/* Center: Clean Playback Controls */}
-          <div className="flex items-center gap-3.5 shrink-0">
+          {/* Mobile Compact Controls (< sm) */}
+          <div className="flex sm:hidden items-center gap-1.5 shrink-0">
+            {currentTrack && (
+              <button
+                onClick={() => handleToggleLike(currentTrack.key)}
+                className="p-2 rounded-full hover:bg-white/10 transition"
+                aria-label="Like"
+              >
+                <Heart
+                  size={18}
+                  weight={currentTrack.liked ? 'fill' : 'regular'}
+                  style={
+                    currentTrack.liked
+                      ? { color: `rgb(${accent.join(',')})` }
+                      : undefined
+                  }
+                  className={currentTrack.liked ? '' : 'text-zinc-400'}
+                />
+              </button>
+            )}
+            <motion.button
+              whileTap={{ scale: 0.92 }}
+              onClick={() => void engine.togglePlay()}
+              className="w-10 h-10 rounded-full bg-white text-zinc-950 flex items-center justify-center shadow-lg"
+              aria-label="Play / Pause"
+            >
+              {engine.isPlaying ? <Pause size={18} weight="fill" /> : <Play size={18} weight="fill" />}
+            </motion.button>
+            <button
+              onClick={engine.nextTrack}
+              className="p-2 rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition"
+              aria-label="Next"
+            >
+              <SkipForward size={18} weight="fill" />
+            </button>
+          </div>
+
+          {/* Center: Clean Playback Controls (Desktop sm+) */}
+          <div className="hidden sm:flex items-center gap-3.5 shrink-0">
             <button
               onClick={engine.prevTrack}
               className="p-2 rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition"
@@ -3489,8 +3755,8 @@ export function App() {
             </button>
           </div>
 
-          {/* Right: Timestamps & Modes */}
-          <div className="flex items-center justify-end gap-2 w-1/3">
+          {/* Right: Timestamps & Modes (Desktop sm+) */}
+          <div className="hidden sm:flex items-center justify-end gap-2 w-1/3">
             <span className="hidden sm:inline font-mono text-xs text-zinc-400 tabular-nums mr-1">
               {formatTime(engine.currentTime)} / {formatTime(engine.duration)}
             </span>
@@ -3532,17 +3798,109 @@ export function App() {
               <Broadcast size={17} weight={engine.autoRadio ? 'fill' : 'regular'} />
             </button>
 
-            <button
-              onClick={() => void devicePopup.togglePopup()}
-              className={`p-1.5 rounded-full transition ${
-                devicePopup.isOpen ? 'text-white bg-white/15' : 'text-zinc-400 hover:text-white'
-              }`}
-              title="Floating Mini-Player (Picture-in-Picture)"
-            >
-              <Browsers size={17} weight={devicePopup.isOpen ? 'fill' : 'regular'} />
-            </button>
+            {!isAndroidApp && (
+              <button
+                onClick={() => void devicePopup.togglePopup()}
+                className={`p-1.5 rounded-full transition ${
+                  devicePopup.isOpen ? 'text-white bg-white/15' : 'text-zinc-400 hover:text-white'
+                }`}
+                title="Floating Mini-Player (Picture-in-Picture)"
+              >
+                <Browsers size={17} weight={devicePopup.isOpen ? 'fill' : 'regular'} />
+              </button>
+            )}
           </div>
         </footer>
+
+        {/* Mobile Bottom Navigation Dock (md:hidden) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="flex md:hidden items-center justify-around bg-[#07070b]/92 backdrop-blur-xl border-t border-white/[0.08] px-2 pt-1.5 pb-[calc(0.45rem+env(safe-area-inset-bottom))] shrink-0"
+        >
+          {[
+            {
+              id: 'home',
+              label: 'Home',
+              icon: House,
+              active: navSection === 'library' && !albumFilter && !artistFilter && !mobilePlaylistsOpen,
+              onClick: () => {
+                setMobilePlaylistsOpen(false);
+                setNavSection('library');
+                setActivePlaylistId(null);
+                setAlbumFilter(null);
+                setArtistFilter(null);
+              },
+            },
+            {
+              id: 'albums',
+              label: 'Albums',
+              icon: Disc,
+              active: navSection === 'albums' && !mobilePlaylistsOpen,
+              onClick: () => {
+                setMobilePlaylistsOpen(false);
+                setNavSection('albums');
+                setActivePlaylistId(null);
+                setAlbumFilter(null);
+                setArtistFilter(null);
+              },
+            },
+            {
+              id: 'playlists',
+              label: 'Playlists',
+              icon: Queue,
+              active:
+                mobilePlaylistsOpen ||
+                navSection === 'playlist' ||
+                navSection === 'liked' ||
+                navSection === 'history',
+              onClick: () => setMobilePlaylistsOpen((o) => !o),
+            },
+            {
+              id: 'fx',
+              label: 'EQ / FX',
+              icon: Equalizer,
+              active: navSection === 'fx' && !mobilePlaylistsOpen,
+              onClick: () => {
+                setMobilePlaylistsOpen(false);
+                setNavSection('fx');
+              },
+            },
+            {
+              id: 'scan',
+              label: isAndroidApp ? 'Scan' : 'Files',
+              icon: isAndroidApp ? ArrowsClockwise : FolderPlus,
+              active: false,
+              onClick: () => {
+                setMobilePlaylistsOpen(false);
+                if (isAndroidApp) {
+                  void handleScanDeviceMusic(true);
+                } else {
+                  filesInputRef.current?.click();
+                }
+              },
+            },
+          ].map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={item.onClick}
+                className={`flex flex-col items-center justify-center gap-0.5 py-1 px-3 rounded-xl transition ${
+                  item.active ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Icon
+                  size={19}
+                  weight={item.active ? 'fill' : 'regular'}
+                  className={item.id === 'scan' && scanningDevice ? 'animate-spin' : ''}
+                  style={item.active ? { color: `rgb(${accent.join(',')})` } : undefined}
+                />
+                <span className="font-mono text-[10px] tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
 
       {/* Always-on-Top Mini-Player Portal */}
@@ -3655,8 +4013,8 @@ export function App() {
           engine.setSleepTimerMinutes(15);
           showToast('Sleep timer: 15 min');
         }}
-        onOpenImportYouTube={() => setImportModalOpen(true)}
-        onToggleMiniPlayer={() => void devicePopup.togglePopup()}
+        onOpenImportYouTube={isAndroidApp ? undefined : () => setImportModalOpen(true)}
+        onToggleMiniPlayer={isAndroidApp ? undefined : () => void devicePopup.togglePopup()}
         onToggleAutoRadio={() => {
           engine.toggleAutoRadio();
           showToast(
@@ -3673,6 +4031,159 @@ export function App() {
         onClose={() => setEditingTrack(null)}
         onSave={handleSaveMetadata}
       />
+
+      {/* Mobile Playlists Drawer Modal */}
+      <AnimatePresence>
+        {mobilePlaylistsOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setMobilePlaylistsOpen(false)}
+            className="fixed inset-0 z-50 md:hidden bg-black/70 backdrop-blur-md flex items-end justify-center"
+          >
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-h-[78dvh] rounded-t-3xl smoked-glass-elevated p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] flex flex-col gap-4"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-base font-bold text-white">Collections &amp; Playlists</h3>
+                  <p className="text-xs text-zinc-400">{playlists.length} playlists · {hydratedTracks.length} tracks</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreatingPlaylist((c) => !c)}
+                  className="flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill-btn text-xs font-medium text-white"
+                >
+                  <Plus size={13} weight="bold" />
+                  <span>New</span>
+                </button>
+              </div>
+
+              {creatingPlaylist && (
+                <form onSubmit={handleCreatePlaylist} className="flex gap-2">
+                  <input
+                    autoFocus
+                    value={newPlaylistName}
+                    onChange={(e) => setNewPlaylistName(e.target.value)}
+                    placeholder="Nama playlist baru..."
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-black/45 border border-white/15 text-xs text-white focus:outline-none focus:border-white/30"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-xl bg-white text-zinc-950 text-xs font-semibold"
+                  >
+                    Create
+                  </button>
+                </form>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNavSection('liked');
+                    setActivePlaylistId(null);
+                    setAlbumFilter(null);
+                    setArtistFilter(null);
+                    setMobilePlaylistsOpen(false);
+                  }}
+                  className={`flex items-center justify-between p-3 rounded-xl border text-left transition ${
+                    navSection === 'liked'
+                      ? 'bg-white/12 border-white/25 text-white'
+                      : 'bg-white/[0.04] border-white/[0.08] text-zinc-300'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 text-xs font-semibold">
+                    <Heart size={15} weight="fill" style={{ color: `rgb(${accent.join(',')})` }} />
+                    Liked Songs
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {hydratedTracks.filter((t) => t.liked).length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNavSection('history');
+                    setActivePlaylistId(null);
+                    setAlbumFilter(null);
+                    setArtistFilter(null);
+                    setMobilePlaylistsOpen(false);
+                  }}
+                  className={`flex items-center justify-between p-3 rounded-xl border text-left transition ${
+                    navSection === 'history'
+                      ? 'bg-white/12 border-white/25 text-white'
+                      : 'bg-white/[0.04] border-white/[0.08] text-zinc-300'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 text-xs font-semibold">
+                    <ClockCounterClockwise size={15} />
+                    Recent
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">{history.length}</span>
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
+                {playlists.map((pl) => {
+                  const active = navSection === 'playlist' && activePlaylistId === pl.id;
+                  return (
+                    <div
+                      key={pl.id}
+                      onClick={() => {
+                        setNavSection('playlist');
+                        setActivePlaylistId(pl.id);
+                        setAlbumFilter(null);
+                        setArtistFilter(null);
+                        setMobilePlaylistsOpen(false);
+                      }}
+                      className={`flex items-center justify-between gap-3 p-2.5 rounded-xl border cursor-pointer transition ${
+                        active
+                          ? 'bg-white/10 border-white/25 text-white'
+                          : 'bg-white/[0.03] border-white/[0.06] text-zinc-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <CoverArtRenderer
+                          coverUrl={pl.coverUrl ?? null}
+                          title={pl.name}
+                          mode={pl.coverUrl ? 'hd' : coverMode}
+                          accentColor={accent}
+                          size={40}
+                          className="w-10 h-10 rounded-lg shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-white truncate">{pl.name}</p>
+                          <p className="font-mono text-[11px] text-zinc-400">
+                            {pl.trackKeys.length} tracks
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestDeletePlaylist(pl);
+                        }}
+                        className="p-2 text-zinc-500 hover:text-red-400 transition"
+                        title="Delete playlist"
+                      >
+                        <Trash size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Delete Confirmation Modal */}
       <ConfirmModal

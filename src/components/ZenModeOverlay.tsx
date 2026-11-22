@@ -116,6 +116,7 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
 }) => {
   const [backdropReady, setBackdropReady] = useState(false);
   const [activeRightTab, setActiveRightTab] = useState<'lyrics' | 'queue'>('lyrics');
+  const [mobileTab, setMobileTab] = useState<'player' | 'lyrics' | 'queue'>('player');
   const [hoverSeek, setHoverSeek] = useState<{ pct: number; time: number } | null>(null);
   const dragControls = useDragControls();
 
@@ -234,9 +235,45 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
             </div>
           </div>
 
+          {/* Mobile 3-Tab Switcher (< lg) */}
+          <div className="relative z-10 flex lg:hidden items-center justify-center pt-2 shrink-0">
+            <div className="flex items-center gap-1 p-1 rounded-full bg-white/[0.05] border border-white/[0.08]">
+              {[
+                { id: 'player' as const, label: 'Player' },
+                { id: 'lyrics' as const, label: 'Lyrics' },
+                { id: 'queue' as const, label: `Up Next (${queueTotal})` },
+              ].map((t) => {
+                const active = mobileTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setMobileTab(t.id);
+                      if (t.id === 'lyrics' || t.id === 'queue') {
+                        setActiveRightTab(t.id);
+                      }
+                    }}
+                    className={`px-3.5 py-1 rounded-full text-xs font-medium transition ${
+                      active
+                        ? 'bg-white text-zinc-950 font-semibold shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Center Split */}
-          <div className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-8 my-6 min-h-0 max-w-6xl w-full mx-auto items-center">
-            <div className="lg:col-span-5 flex flex-col items-center lg:items-start gap-5">
+          <div className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto] gap-4 lg:gap-x-8 lg:gap-y-4 my-3 lg:my-6 min-h-0 max-w-6xl w-full mx-auto items-center">
+            <div
+              className={`${
+                mobileTab === 'player' ? 'flex' : 'hidden'
+              } lg:flex lg:col-span-5 lg:row-span-2 flex-col items-center lg:items-start justify-center gap-4 min-h-0`}
+            >
               <button
                 type="button"
                 onClick={nextCoverMode}
@@ -252,13 +289,13 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
                   isPlaying={isPlaying}
                   tuner={tuner}
                   getFrequencyData={getFrequencyData}
-                  className="w-64 h-64 sm:w-80 sm:h-80 rounded-2xl shadow-2xl"
+                  className="w-56 h-56 sm:w-72 sm:h-72 lg:w-80 lg:h-80 rounded-2xl shadow-2xl"
                 />
               </button>
 
               <div className="w-full max-w-xs text-center lg:text-left">
                 <div className="flex items-center justify-center lg:justify-between gap-3">
-                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white truncate">
+                  <h1 className="text-xl sm:text-2xl lg:text-3xl font-bold tracking-tight text-white truncate">
                     {track?.title ?? 'Ready to play'}
                   </h1>
                   {track && (
@@ -281,79 +318,87 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
               </div>
             </div>
 
-            <div className="lg:col-span-7 flex flex-col gap-4 h-full min-h-0">
-              <div className="flex-1 smoked-glass rounded-2xl p-6 min-h-[220px] overflow-hidden flex flex-col gap-3">
-                <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.04] border border-white/[0.06] shrink-0 self-start">
-                  {[
-                    { id: 'lyrics' as const, label: 'Lyrics' },
-                    { id: 'queue' as const, label: `Up Next (${queueTotal})` },
-                  ].map((tab) => {
-                    const active = activeRightTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setActiveRightTab(tab.id)}
-                        className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
-                          active
-                            ? 'bg-white text-zinc-950 font-semibold shadow-sm'
-                            : 'text-zinc-400 hover:text-zinc-100'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex-1 min-h-0 flex flex-col">
-                  {activeRightTab === 'lyrics' ? (
-                    <LyricsPanel
-                      track={track}
-                      currentTime={currentTime}
-                      duration={duration}
-                      onSeek={onSeek}
-                      onSaveCustomLyrics={onSaveCustomLyrics}
-                      offset={lyricOffset}
-                      onAdjustOffset={onAdjustLyricOffset}
-                      onSetOffset={onSetLyricOffset}
-                    />
-                  ) : (
-                    <QueuePanel
-                      currentTrack={track}
-                      queueTracks={queueTracks}
-                      upNextTracks={upNextTracks}
-                      autoRadio={autoRadio}
-                      onToggleAutoRadio={onToggleAutoRadio ?? (() => {})}
-                      onPlayTrack={(t) => onPlayTrack?.(t)}
-                      onMoveQueue={onMoveQueue ?? (() => {})}
-                      onRemoveQueue={onRemoveQueue ?? (() => {})}
-                      onClearQueue={onClearQueue ?? (() => {})}
-                    />
-                  )}
-                </div>
+            <div
+              className={`${
+                mobileTab !== 'player' ? 'flex' : 'hidden'
+              } lg:flex lg:col-span-7 lg:row-start-1 h-full smoked-glass rounded-2xl p-4 sm:p-6 min-h-[220px] overflow-hidden flex-col gap-3`}
+            >
+              <div className="hidden lg:flex items-center gap-1 p-1 rounded-xl bg-white/[0.04] border border-white/[0.06] shrink-0 self-start">
+                {[
+                  { id: 'lyrics' as const, label: 'Lyrics' },
+                  { id: 'queue' as const, label: `Up Next (${queueTotal})` },
+                ].map((tab) => {
+                  const active = activeRightTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveRightTab(tab.id);
+                        setMobileTab(tab.id);
+                      }}
+                      className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
+                        active
+                          ? 'bg-white text-zinc-950 font-semibold shadow-sm'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
               </div>
-              <button
-                type="button"
-                onClick={onCycleVisualizerMode}
-                aria-label={`Ganti visualizer (sekarang ${vizLabel})`}
-                title={`Visualizer: ${vizLabel}`}
-                className="smoked-glass rounded-2xl p-4 shrink-0 w-full text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
-              >
-                <AsciiVisualizer
-                  mode={visualizerMode}
-                  isPlaying={isPlaying}
-                  accentColor={accent}
-                  getFrequencyData={getFrequencyData}
-                  getWaveformData={getWaveformData}
-                  height={92}
-                />
-              </button>
+
+              <div className="flex-1 min-h-0 flex flex-col">
+                {activeRightTab === 'lyrics' ? (
+                  <LyricsPanel
+                    track={track}
+                    currentTime={currentTime}
+                    duration={duration}
+                    onSeek={onSeek}
+                    onSaveCustomLyrics={onSaveCustomLyrics}
+                    offset={lyricOffset}
+                    onAdjustOffset={onAdjustLyricOffset}
+                    onSetOffset={onSetLyricOffset}
+                  />
+                ) : (
+                  <QueuePanel
+                    currentTrack={track}
+                    queueTracks={queueTracks}
+                    upNextTracks={upNextTracks}
+                    autoRadio={autoRadio}
+                    onToggleAutoRadio={onToggleAutoRadio ?? (() => {})}
+                    onPlayTrack={(t) => onPlayTrack?.(t)}
+                    onMoveQueue={onMoveQueue ?? (() => {})}
+                    onRemoveQueue={onRemoveQueue ?? (() => {})}
+                    onClearQueue={onClearQueue ?? (() => {})}
+                  />
+                )}
+              </div>
             </div>
+
+            <button
+              type="button"
+              onClick={onCycleVisualizerMode}
+              aria-label={`Ganti visualizer (sekarang ${vizLabel})`}
+              title={`Visualizer: ${vizLabel}`}
+              className={`${
+                mobileTab === 'player' ? 'block' : 'hidden'
+              } lg:block lg:col-span-7 lg:row-start-2 smoked-glass rounded-2xl p-3 sm:p-4 shrink-0 w-full text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60`}
+            >
+              <AsciiVisualizer
+                mode={visualizerMode}
+                isPlaying={isPlaying}
+                accentColor={accent}
+                getFrequencyData={getFrequencyData}
+                getWaveformData={getWaveformData}
+                height={80}
+              />
+            </button>
           </div>
 
           {/* Transport */}
-          <div className="relative z-10 max-w-2xl w-full mx-auto space-y-3">
+          <div className="relative z-10 max-w-2xl w-full mx-auto space-y-3 pb-[calc(0.25rem+env(safe-area-inset-bottom))]">
             <div className="flex items-center gap-3 font-mono text-xs text-zinc-300">
               <span className="tabular-nums w-11 text-right">{formatTime(currentTime)}</span>
               <div
@@ -364,13 +409,31 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
                   setHoverSeek({ pct: ratio * 100, time: ratio * duration });
                 }}
                 onMouseLeave={() => setHoverSeek(null)}
+                onTouchStart={(e) => {
+                  if (!duration || !e.touches[0]) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
+                  setHoverSeek({ pct: ratio * 100, time: ratio * duration });
+                }}
+                onTouchMove={(e) => {
+                  if (!duration || !e.touches[0]) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.touches[0].clientX - rect.left) / rect.width));
+                  setHoverSeek({ pct: ratio * 100, time: ratio * duration });
+                }}
+                onTouchEnd={() => {
+                  if (hoverSeek && duration) {
+                    onSeek(hoverSeek.time);
+                  }
+                  setHoverSeek(null);
+                }}
                 onClick={(e) => {
                   if (!duration) return;
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                   onSeek(ratio * duration);
                 }}
-                className="relative flex-1 h-2 rounded-sm bg-white/15 cursor-pointer group"
+                className="relative flex-1 h-3 lg:h-2 rounded-sm bg-white/15 cursor-pointer group touch-none flex items-center"
               >
                 {hoverSeek && (
                   <div

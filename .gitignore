@@ -22,3 +22,12 @@ scripts/__pycache__/
 Thumbs.db
 .env
 .env.*
+
+# Android / Capacitor build artifacts & signing keys
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/keystore.properties
+android/*.keystore
+release/
