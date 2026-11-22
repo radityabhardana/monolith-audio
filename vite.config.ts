@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite';
 import {
   closeSync,
   copyFileSync,
+  cpSync,
   createReadStream,
   existsSync,
   mkdirSync,
@@ -602,6 +603,10 @@ function copyAndroidPublic(): Plugin {
         if (entry.isFile()) {
           copyFileSync(src, dest);
         }
+      }
+      const bundleDir = resolve(process.cwd(), 'android_bundle');
+      if (existsSync(bundleDir)) {
+        cpSync(bundleDir, resolve(outDir, 'bundled'), { recursive: true });
       }
     },
   };

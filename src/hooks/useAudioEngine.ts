@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AudioFxSettings, EQBand, RepeatMode, Track } from '../types/music';
+import { isNativeAndroid } from '../utils/nativeAndroid';
 import { DEFAULT_AUDIO_FX } from '../utils/storage';
 
 export const DEFAULT_EQ_BANDS: EQBand[] = [
@@ -91,12 +92,53 @@ export function useAudioEngine({
   const pendingSeekCleanupRef = useRef<(() => void) | null>(null);
   const autoCrossfadedSrcRef = useRef<string | null>(null);
   const xfadeStopTimerRef = useRef<number | null>(null);
+  const loadedTrackIdRef = useRef<string | null>(null);
+  const blobCacheRef = useRef<Map<string, string>>(new Map());
   const recentRadioIdsRef = useRef<string[]>([]);
   const lastPositionSyncRef = useRef(0);
 
   const clearPendingSeek = useCallback(() => {
     pendingSeekCleanupRef.current?.();
     pendingSeekCleanupRef.current = null;
+  }, []);
+
+  const resolvePlayableUrl = useCallback(async (track: Track): Promise<string> => {
+    const rawUrl = track.fileUrl;
+    if (!rawUrl || rawUrl.startsWith('blob:') || rawUrl.startsWith('data:')) {
+      return rawUrl;
+    }
+    const isAndroidLocalAsset =
+      isNativeAndroid() &&
+      (rawUrl.startsWith('bundled/') ||
+        rawUrl.includes('/_capacitor_file_') ||
+        rawUrl.startsWith('/_capacitor_file_'));
+    if (!isAndroidLocalAsset) {
+      return rawUrl;
+    }
+    const cached = blobCacheRef.current.get(track.id);
+    if (cached) {
+      blobCacheRef.current.delete(track.id);
+      blobCacheRef.current.set(track.id, cached);
+      return cached;
+    }
+    try {
+      const res = await fetch(rawUrl);
+      if (!res.ok) return rawUrl;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return rawUrl;
+      const blobUrl = URL.createObjectURL(blob);
+      blobCacheRef.current.set(track.id, blobUrl);
+      while (blobCacheRef.current.size > 3) {
+        const oldestKey = blobCacheRef.current.keys().next().value;
+        if (!oldestKey) break;
+        const oldestUrl = blobCacheRef.current.get(oldestKey);
+        blobCacheRef.current.delete(oldestKey);
+        if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+      }
+      return blobUrl;
+    } catch {
+      return rawUrl;
+    }
   }, []);
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -490,17 +532,20 @@ export function useAudioEngine({
 
       const ctx = ctxRef.current;
       const mGain = mainGainRef.current;
+      const isDifferentTrack = loadedTrackIdRef.current !== track.id;
       const wasPlayingDifferent =
-        !audio.paused && Boolean(audio.src) && audio.src !== track.fileUrl;
+        !audio.paused && Boolean(audio.src) && isDifferentTrack;
       const overlapDur =
         wasPlayingDifferent && crossfadeSec > 0 ? crossfadeSec : 0;
       const didOverlap =
         overlapDur > 0 ? startOutgoingOverlap(overlapDur) : false;
 
       autoCrossfadedSrcRef.current = null;
+      const playableUrl = await resolvePlayableUrl(track);
 
-      if (audio.src !== track.fileUrl) {
-        audio.src = track.fileUrl;
+      if (loadedTrackIdRef.current !== track.id || !audio.src) {
+        loadedTrackIdRef.current = track.id;
+        audio.src = playableUrl;
         audio.load();
         setCurrentTime(0);
       }
@@ -545,6 +590,7 @@ export function useAudioEngine({
       ensureAudioGraph,
       clearPendingSeek,
       startOutgoingOverlap,
+      resolvePlayableUrl,
       onSelectTrack,
       onTrackStarted,
       onPlaybackError,
@@ -558,28 +604,7 @@ export function useAudioEngine({
     const audio = audioRef.current;
     if (!audio) return;
 
-    if (!currentTrack && tracks.length > 0) {
-      await playTrack(tracks[0]);
-      return;
-    }
-    if (!currentTrack) return;
-
-    ensureAudioGraph();
-    if (audio.src !== currentTrack.fileUrl) {
-      clearPendingSeek();
-      audio.src = currentTrack.fileUrl;
-      audio.load();
-    }
-
-    if (audio.paused) {
-      try {
-        await audio.play();
-        setIsPlaying(true);
-      } catch {
-        setIsPlaying(false);
-        onPlaybackError?.(currentTrack);
-      }
-    } else {
+    if (!audio.paused) {
       audio.pause();
       xfadeAudioRef.current?.pause();
       if (xfadeStopTimerRef.current) {
@@ -587,8 +612,40 @@ export function useAudioEngine({
         xfadeStopTimerRef.current = null;
       }
       setIsPlaying(false);
+      return;
     }
-  }, [currentTrack, tracks, playTrack, ensureAudioGraph, clearPendingSeek, onPlaybackError]);
+
+    if (!currentTrack && tracks.length > 0) {
+      await playTrack(tracks[0]);
+      return;
+    }
+    if (!currentTrack) return;
+
+    ensureAudioGraph();
+    if (loadedTrackIdRef.current !== currentTrack.id || !audio.src) {
+      clearPendingSeek();
+      const playableUrl = await resolvePlayableUrl(currentTrack);
+      loadedTrackIdRef.current = currentTrack.id;
+      audio.src = playableUrl;
+      audio.load();
+    }
+
+    try {
+      await audio.play();
+      setIsPlaying(true);
+    } catch {
+      setIsPlaying(false);
+      onPlaybackError?.(currentTrack);
+    }
+  }, [
+    currentTrack,
+    tracks,
+    playTrack,
+    ensureAudioGraph,
+    clearPendingSeek,
+    resolvePlayableUrl,
+    onPlaybackError,
+  ]);
 
   const seek = useCallback((timeSec: number) => {
     const audio = audioRef.current;
@@ -605,24 +662,38 @@ export function useAudioEngine({
     const audio = audioRef.current;
     if (!audio) return;
     clearPendingSeek();
+    let aborted = false;
     audio.pause();
-    audio.src = track.fileUrl;
-    audio.load();
-    const onLoadedMetadata = () => {
-      pendingSeekCleanupRef.current = null;
-      const max = Number.isFinite(audio.duration) ? audio.duration : timeSec;
-      audio.currentTime = Math.max(0, Math.min(timeSec, max));
-      setCurrentTime(audio.currentTime);
-    };
-    audio.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+    loadedTrackIdRef.current = track.id;
+
+    void resolvePlayableUrl(track).then((playableUrl) => {
+      if (aborted || loadedTrackIdRef.current !== track.id) return;
+      audio.src = playableUrl;
+      audio.load();
+      const onLoadedMetadata = () => {
+        pendingSeekCleanupRef.current = null;
+        const max = Number.isFinite(audio.duration) ? audio.duration : timeSec;
+        audio.currentTime = Math.max(0, Math.min(timeSec, max));
+        setCurrentTime(audio.currentTime);
+      };
+      audio.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      pendingSeekCleanupRef.current = () => {
+        aborted = true;
+        audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      };
+    });
     pendingSeekCleanupRef.current = () => {
-      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      aborted = true;
     };
     setCurrentTime(0);
     setIsPlaying(false);
-  }, [clearPendingSeek]);
+  }, [clearPendingSeek, resolvePlayableUrl]);
 
-  useEffect(() => () => clearPendingSeek(), [clearPendingSeek]);
+  useEffect(() => () => {
+    clearPendingSeek();
+    blobCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+    blobCacheRef.current.clear();
+  }, [clearPendingSeek]);
 
   const nextTrack = useCallback(() => {
     if (queueIds.length > 0) {
@@ -775,8 +846,18 @@ export function useAudioEngine({
         : [{ src: '/icon.svg', sizes: '512x512', type: 'image/svg+xml' }],
     });
 
-    navigator.mediaSession.setActionHandler('play', () => void togglePlay());
-    navigator.mediaSession.setActionHandler('pause', () => void togglePlay());
+    navigator.mediaSession.setActionHandler('play', () => {
+      if (audioRef.current?.paused !== false) void togglePlay();
+    });
+    navigator.mediaSession.setActionHandler('pause', () => {
+      audioRef.current?.pause();
+      xfadeAudioRef.current?.pause();
+      if (xfadeStopTimerRef.current) {
+        window.clearTimeout(xfadeStopTimerRef.current);
+        xfadeStopTimerRef.current = null;
+      }
+      setIsPlaying(false);
+    });
     navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
     navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
     navigator.mediaSession.setActionHandler('seekbackward', (details) => {

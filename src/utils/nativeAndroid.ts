@@ -1,7 +1,8 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
-import { AudioFormat, Playlist, Track } from '../types/music';
+import { AudioFormat, Playlist, Track, UserPreferences } from '../types/music';
+import { parseLrc } from './id3';
 
 export interface NativeAudioItem {
   id: string;
@@ -34,6 +35,71 @@ export function isNativeAndroid(): boolean {
     return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
   } catch {
     return false;
+  }
+}
+
+interface BundledManifestEntry {
+  id: string;
+  file: string;
+  cover?: string | null;
+  duration?: number;
+  title?: string;
+  artist?: string;
+  album?: string;
+  lyrics?: string;
+  accentColor?: [number, number, number];
+  source?: string;
+}
+
+export async function loadBundledAndroidLibrary(): Promise<{
+  tracks: Track[];
+  playlists: Playlist[];
+  likedKeys: string[];
+  stateDefaults: Partial<UserPreferences> | null;
+}> {
+  if (!isNativeAndroid()) {
+    return { tracks: [], playlists: [], likedKeys: [], stateDefaults: null };
+  }
+  try {
+    const [manifestRes, stateRes] = await Promise.all([
+      fetch('bundled/manifest.json').catch(() => null),
+      fetch('bundled/state.json').catch(() => null),
+    ]);
+    const manifest: BundledManifestEntry[] =
+      manifestRes && manifestRes.ok ? await manifestRes.json() : [];
+    const stateData: Partial<UserPreferences> | null =
+      stateRes && stateRes.ok ? await stateRes.json() : null;
+
+    const now = Date.now();
+    const tracks: Track[] = (Array.isArray(manifest) ? manifest : []).map((entry, idx) => {
+      const rgb: [number, number, number] =
+        Array.isArray(entry.accentColor) && entry.accentColor.length === 3
+          ? [entry.accentColor[0], entry.accentColor[1], entry.accentColor[2]]
+          : [212, 212, 216];
+      return {
+        id: `bundled-${entry.id}`,
+        key: `yt::${entry.id}`,
+        title: entry.title || entry.id,
+        artist: entry.artist || 'Unknown Artist',
+        album: entry.album || 'Local Collection',
+        duration: Math.max(0, Number(entry.duration) || 0),
+        fileUrl: `bundled/audio/${entry.file}`,
+        coverUrl: entry.cover ? `bundled/covers/${entry.cover}` : null,
+        accentColor: rgb,
+        format: 'M4A',
+        bitrate: '96 kbps',
+        lyrics: entry.lyrics ? parseLrc(entry.lyrics) : [],
+        liked: false,
+        addedAt: now - idx,
+        fileName: entry.file,
+      };
+    });
+
+    const playlists = Array.isArray(stateData?.playlists) ? stateData.playlists : [];
+    const likedKeys = Array.isArray(stateData?.likedKeys) ? stateData.likedKeys : [];
+    return { tracks, playlists, likedKeys, stateDefaults: stateData };
+  } catch {
+    return { tracks: [], playlists: [], likedKeys: [], stateDefaults: null };
   }
 }
 

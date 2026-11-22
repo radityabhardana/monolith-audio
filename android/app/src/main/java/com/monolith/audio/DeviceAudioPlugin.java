@@ -80,6 +80,30 @@ public class DeviceAudioPlugin extends Plugin {
         }
     }
 
+    private boolean isExcludedAudioPath(String path, String fileName) {
+        String lowerPath = path.toLowerCase().replace('\\', '/');
+        String lowerName = fileName.toLowerCase();
+        String[] blockedPathSegments = {
+            "whatsapp", "com.whatsapp", "voice notes", "voicenotes",
+            "telegram", "discord", "viber", "wechat", "signal", "/line/",
+            "ringtones", "notifications", "alarms", "recordings",
+            "callrecord", "/call/", "sound_recorder", "voice_recorder", "voicerecorder",
+            "/android/media/", "/android/data/", "/android/obb/", "/system/", "/cache/"
+        };
+        for (String seg : blockedPathSegments) {
+            if (lowerPath.contains(seg)) return true;
+        }
+        if (lowerName.endsWith(".amr") || lowerName.endsWith(".3gp") ||
+            lowerName.endsWith(".awb") || lowerName.endsWith(".m4r")) {
+            return true;
+        }
+        if ((lowerName.startsWith("ptt-") || lowerName.startsWith("aud-")) &&
+            (lowerPath.contains("media") || lowerPath.contains("voice"))) {
+            return true;
+        }
+        return false;
+    }
+
     private void runScan(PluginCall call) {
         Context ctx = getContext().getApplicationContext();
         executor.execute(() -> {
@@ -99,7 +123,8 @@ public class DeviceAudioPlugin extends Plugin {
                 MediaStore.Audio.Media.IS_MUSIC
             };
 
-            String selection = MediaStore.Audio.Media.DURATION + " >= 5000";
+            String selection = MediaStore.Audio.Media.IS_MUSIC + " != 0 AND "
+                + MediaStore.Audio.Media.DURATION + " >= 30000";
             String sortOrder = MediaStore.Audio.Media.DATE_ADDED + " DESC";
 
             try (Cursor cursor = resolver.query(
@@ -125,10 +150,11 @@ public class DeviceAudioPlugin extends Plugin {
                         if (path == null || path.isEmpty()) continue;
                         File f = new File(path);
                         if (!f.exists() || !f.canRead()) continue;
+                        if (isExcludedAudioPath(path, f.getName())) continue;
 
                         long durationMs = cursor.getLong(durCol);
                         int isMusic = cursor.getInt(isMusicCol);
-                        if (isMusic == 0 && durationMs < 20000) continue;
+                        if (isMusic == 0 || durationMs < 30000) continue;
 
                         long id = cursor.getLong(idCol);
                         String title = cursor.getString(titleCol);

@@ -71,6 +71,7 @@ import { fetchInboxManifest, listIdOf, syncInbox } from './utils/inboxSync';
 import {
   initAndroidSystemUI,
   isNativeAndroid,
+  loadBundledAndroidLibrary,
   registerAndroidBackButton,
   scanDeviceAudio,
   updateNativeAudioState,
@@ -253,11 +254,14 @@ export function App() {
     });
   }, [tracks, likedKeys, customLyrics, metadataOverrides]);
 
-  // YouTube-synced songs belong to their playlist; the Home/Albums/Artists
-  // library views only list songs the user added themselves
+  // YouTube-synced songs belong to their playlist on desktop; on Android the
+  // 4 built-in playlists are also indexed in Albums and Artists views
   const libraryTracks = useMemo(
-    () => hydratedTracks.filter((t) => !t.key.startsWith('yt::')),
-    [hydratedTracks]
+    () =>
+      isAndroidApp
+        ? hydratedTracks
+        : hydratedTracks.filter((t) => !t.key.startsWith('yt::')),
+    [hydratedTracks, isAndroidApp]
   );
 
   const currentTrack = useMemo(() => {
@@ -763,24 +767,24 @@ export function App() {
           ];
         });
         setCurrentTrackId((prev) => prev ?? res.tracks[0]?.id ?? null);
-        if (res.folderPlaylists.length > 0) {
-          setPlaylists((prev) => {
-            const byId = new Map(prev.map((p) => [p.id, p]));
-            const base = prev.filter((p) => !isUntouchedDefaultPlaylist(p));
-            const next = [...base];
-            for (const fpl of res.folderPlaylists) {
-              const existing = byId.get(fpl.id);
-              if (existing) {
-                const merged = Array.from(new Set([...existing.trackKeys, ...fpl.trackKeys]));
-                const idx = next.findIndex((x) => x.id === fpl.id);
-                if (idx !== -1) next[idx] = { ...next[idx], trackKeys: merged };
-              } else if (hasOnlyDefaultPlaylists(prev)) {
-                next.push(fpl);
-              }
+        setPlaylists((prev) => {
+          const staleMsgRe = /^pl-android-folder-.*(whatsapp|voice|ptt|record|alarm|ringtone|notification|telegram)/i;
+          const cleaned = prev.filter((p) => !staleMsgRe.test(p.id));
+          const byId = new Map(cleaned.map((p) => [p.id, p]));
+          const base = cleaned.filter((p) => !isUntouchedDefaultPlaylist(p));
+          const next = [...base];
+          for (const fpl of res.folderPlaylists) {
+            const existing = byId.get(fpl.id);
+            if (existing) {
+              const merged = Array.from(new Set([...existing.trackKeys, ...fpl.trackKeys]));
+              const idx = next.findIndex((x) => x.id === fpl.id);
+              if (idx !== -1) next[idx] = { ...next[idx], trackKeys: merged };
+            } else if (hasOnlyDefaultPlaylists(prev)) {
+              next.push(fpl);
             }
-            return next.length > 0 ? next : prev;
-          });
-        }
+          }
+          return next.length > 0 ? next : prev;
+        });
         showToast(`${res.tracks.length} lagu ditemukan dari penyimpanan HP`);
       } finally {
         setScanningDevice(false);
@@ -928,27 +932,84 @@ export function App() {
         if (existing.has(t.key)) kept.push(t);
         else revokeTrackUrls(t);
       }
-      const synced = isAndroidApp
-        ? []
-        : await syncInbox(existing, buildTrackFromFile, () => cancelled);
-      const androidScan = isAndroidApp
-        ? await scanDeviceAudio(false)
-        : { granted: false, tracks: [] as Track[], folderPlaylists: [] as Playlist[] };
+      const [synced, androidScan, bundledLib] = await Promise.all([
+        isAndroidApp
+          ? Promise.resolve([] as Track[])
+          : syncInbox(existing, buildTrackFromFile, () => cancelled),
+        isAndroidApp
+          ? scanDeviceAudio(false)
+          : Promise.resolve({
+              granted: false,
+              tracks: [] as Track[],
+              folderPlaylists: [] as Playlist[],
+            }),
+        isAndroidApp
+          ? loadBundledAndroidLibrary()
+          : Promise.resolve({
+              tracks: [] as Track[],
+              playlists: [] as Playlist[],
+              likedKeys: [] as string[],
+              stateDefaults: null,
+            }),
+      ]);
       if (cancelled) {
         for (const t of kept) revokeTrackUrls(t);
         for (const t of synced) revokeTrackUrls(t);
         return;
       }
-      if (isAndroidApp && androidScan.folderPlaylists.length > 0) {
+      if (isAndroidApp && bundledLib.playlists.length > 0) {
+        const staleMsgRe =
+          /^pl-android-folder-.*(whatsapp|voice|ptt|record|alarm|ringtone|notification|telegram)/i;
+        setPlaylists((prev) => {
+          const cleaned = prev.filter(
+            (p) => !isUntouchedDefaultPlaylist(p) && !staleMsgRe.test(p.id)
+          );
+          const merged = [...cleaned];
+          for (const bpl of bundledLib.playlists) {
+            const bListId = listIdOf(bpl.source);
+            const idx = merged.findIndex(
+              (p) =>
+                p.id === bpl.id ||
+                (bListId !== null && listIdOf(p.source) === bListId)
+            );
+            if (idx !== -1) {
+              merged[idx] = {
+                ...merged[idx],
+                name: bpl.name || merged[idx].name,
+                coverUrl: merged[idx].coverUrl || bpl.coverUrl,
+                source: merged[idx].source || bpl.source,
+                trackKeys: Array.from(
+                  new Set([...bpl.trackKeys, ...merged[idx].trackKeys])
+                ),
+              };
+            } else {
+              merged.push(bpl);
+            }
+          }
+          return merged.length > 0 ? merged : bundledLib.playlists;
+        });
+        if (bundledLib.likedKeys.length > 0) {
+          setLikedKeys((prev) =>
+            prev.length === 0 ? bundledLib.likedKeys : prev
+          );
+        }
+      } else if (isAndroidApp && androidScan.folderPlaylists.length > 0) {
         setPlaylists((prev) =>
           hasOnlyDefaultPlaylists(prev) ? androidScan.folderPlaylists : prev
         );
       }
-      const keptKeys = new Set(kept.map((t) => t.key));
+      const bundledKeySet = new Set(bundledLib.tracks.map((t) => t.key));
+      const keptNonDuplicate = kept.filter((t) => !bundledKeySet.has(t.key));
+      const keptKeys = new Set([...bundledKeySet, ...keptNonDuplicate.map((t) => t.key)]);
       const uniqueAndroidTracks = androidScan.tracks.filter((t) => !keptKeys.has(t.key));
       // the manifest carries the real titles from YouTube, so they survive a
       // reload even when the id3 tags come back empty
-      const all = [...synced, ...uniqueAndroidTracks, ...kept].map((track) => {
+      const all = [
+        ...synced,
+        ...bundledLib.tracks,
+        ...uniqueAndroidTracks,
+        ...keptNonDuplicate,
+      ].map((track) => {
         const entry = manifestByKey.get(track.key);
         if (!entry) return track;
         return {
