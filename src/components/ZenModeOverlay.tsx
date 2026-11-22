@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useDragControls } from 'motion/react';
 import {
   CaretDown,
   Heart,
@@ -24,6 +24,7 @@ import { AsciiVisualizer } from './AsciiVisualizer';
 import { DevaultArtworkCanvas } from './DevaultArtworkCanvas';
 import { KawarpBackdrop } from './KawarpBackdrop';
 import { LyricsPanel } from './LyricsPanel';
+import { QueuePanel } from './QueuePanel';
 
 interface ZenModeOverlayProps {
   open: boolean;
@@ -54,6 +55,15 @@ interface ZenModeOverlayProps {
   onSaveCustomLyrics: (trackKey: string, lyrics: LyricLine[]) => void;
   lyricOffset: number;
   onAdjustLyricOffset: (delta: number) => void;
+  onSetLyricOffset?: (newOffset: number) => void;
+  queueTracks?: Track[];
+  upNextTracks?: Track[];
+  autoRadio?: boolean;
+  onToggleAutoRadio?: () => void;
+  onPlayTrack?: (track: Track) => void;
+  onMoveQueue?: (from: number, to: number) => void;
+  onRemoveQueue?: (index: number) => void;
+  onClearQueue?: () => void;
 }
 
 const ART_STYLES: { id: CoverRenderMode; label: string }[] = [
@@ -94,12 +104,25 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
   onSaveCustomLyrics,
   lyricOffset,
   onAdjustLyricOffset,
+  onSetLyricOffset,
+  queueTracks = [],
+  upNextTracks = [],
+  autoRadio = false,
+  onToggleAutoRadio,
+  onPlayTrack,
+  onMoveQueue,
+  onRemoveQueue,
+  onClearQueue,
 }) => {
   const [backdropReady, setBackdropReady] = useState(false);
+  const [activeRightTab, setActiveRightTab] = useState<'lyrics' | 'queue'>('lyrics');
+  const [hoverSeek, setHoverSeek] = useState<{ pct: number; time: number } | null>(null);
+  const dragControls = useDragControls();
 
   useEffect(() => {
     if (!open) {
       setBackdropReady(false);
+      setHoverSeek(null);
       return;
     }
     const raf = window.requestAnimationFrame(() => {
@@ -117,6 +140,7 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
     const i = ART_STYLES.findIndex((s) => s.id === coverMode);
     onChangeCoverMode(ART_STYLES[(i + 1) % ART_STYLES.length].id);
   };
+  const queueTotal = queueTracks.length > 0 ? queueTracks.length : upNextTracks.length;
 
   return (
     <AnimatePresence>
@@ -126,6 +150,16 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
           animate={{ y: '0%' }}
           exit={{ y: '100%' }}
           transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
+          drag="y"
+          dragControls={dragControls}
+          dragListener={false}
+          dragConstraints={{ top: 0, bottom: 0 }}
+          dragElastic={{ top: 0, bottom: 0.7 }}
+          onDragEnd={(_, info) => {
+            if (info.offset.y > 110 || info.velocity.y > 420) {
+              onClose();
+            }
+          }}
           className="fixed inset-0 z-40 bg-[#070709] border-t border-white/10 shadow-[0_-24px_64px_rgba(0,0,0,0.85)] flex flex-col justify-between p-6 md:p-10 pt-14 overflow-hidden will-change-transform"
         >
           {/* Ambient radial accent glow behind deferred WebGL layer */}
@@ -154,19 +188,26 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
             </motion.div>
           )}
 
-          {/* Top Pull-Down Handle */}
+          {/* Top Pull-Down Handle (supports drag-to-dismiss & click) */}
           <button
             type="button"
+            onPointerDown={(e) => dragControls.start(e)}
             onClick={onClose}
-            aria-label="Tutup halaman detail lagu"
-            title="Tutup (Esc)"
-            className="absolute top-3 left-1/2 -translate-x-1/2 z-20 py-2 px-6 group cursor-pointer focus:outline-none"
+            aria-label="Tarik ke bawah atau klik untuk menutup detail lagu"
+            title="Tarik ke bawah / Klik untuk tutup (Esc)"
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-20 py-2 px-8 group cursor-grab active:cursor-grabbing touch-none focus:outline-none"
           >
             <div className="w-11 h-1 rounded-full bg-white/25 group-hover:bg-white/55 transition-colors" />
           </button>
 
-          {/* Top Bar */}
-          <div className="relative z-10 flex items-center justify-between gap-4 max-w-6xl w-full mx-auto">
+          {/* Top Bar (also draggable to dismiss) */}
+          <div
+            onPointerDown={(e) => {
+              if ((e.target as HTMLElement).closest('button')) return;
+              dragControls.start(e);
+            }}
+            className="relative z-10 flex items-center justify-between gap-4 max-w-6xl w-full mx-auto cursor-grab active:cursor-grabbing touch-none"
+          >
             <span className="text-xs font-mono text-zinc-300/80">
               ZEN // {track?.format ?? 'AUDIO'} · {track?.bitrate ?? 'LOCAL'}
             </span>
@@ -241,16 +282,56 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
             </div>
 
             <div className="lg:col-span-7 flex flex-col gap-4 h-full min-h-0">
-              <div className="flex-1 smoked-glass rounded-2xl p-6 min-h-[220px] overflow-hidden flex flex-col">
-                <LyricsPanel
-                  track={track}
-                  currentTime={currentTime}
-                  duration={duration}
-                  onSeek={onSeek}
-                  onSaveCustomLyrics={onSaveCustomLyrics}
-                  offset={lyricOffset}
-                  onAdjustOffset={onAdjustLyricOffset}
-                />
+              <div className="flex-1 smoked-glass rounded-2xl p-6 min-h-[220px] overflow-hidden flex flex-col gap-3">
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.04] border border-white/[0.06] shrink-0 self-start">
+                  {[
+                    { id: 'lyrics' as const, label: 'Lyrics' },
+                    { id: 'queue' as const, label: `Up Next (${queueTotal})` },
+                  ].map((tab) => {
+                    const active = activeRightTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveRightTab(tab.id)}
+                        className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
+                          active
+                            ? 'bg-white text-zinc-950 font-semibold shadow-sm'
+                            : 'text-zinc-400 hover:text-zinc-100'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex-1 min-h-0 flex flex-col">
+                  {activeRightTab === 'lyrics' ? (
+                    <LyricsPanel
+                      track={track}
+                      currentTime={currentTime}
+                      duration={duration}
+                      onSeek={onSeek}
+                      onSaveCustomLyrics={onSaveCustomLyrics}
+                      offset={lyricOffset}
+                      onAdjustOffset={onAdjustLyricOffset}
+                      onSetOffset={onSetLyricOffset}
+                    />
+                  ) : (
+                    <QueuePanel
+                      currentTrack={track}
+                      queueTracks={queueTracks}
+                      upNextTracks={upNextTracks}
+                      autoRadio={autoRadio}
+                      onToggleAutoRadio={onToggleAutoRadio ?? (() => {})}
+                      onPlayTrack={(t) => onPlayTrack?.(t)}
+                      onMoveQueue={onMoveQueue ?? (() => {})}
+                      onRemoveQueue={onRemoveQueue ?? (() => {})}
+                      onClearQueue={onClearQueue ?? (() => {})}
+                    />
+                  )}
+                </div>
               </div>
               <button
                 type="button"
@@ -276,16 +357,37 @@ export const ZenModeOverlay: React.FC<ZenModeOverlayProps> = ({
             <div className="flex items-center gap-3 font-mono text-xs text-zinc-300">
               <span className="tabular-nums w-11 text-right">{formatTime(currentTime)}</span>
               <div
+                onMouseMove={(e) => {
+                  if (!duration) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  setHoverSeek({ pct: ratio * 100, time: ratio * duration });
+                }}
+                onMouseLeave={() => setHoverSeek(null)}
                 onClick={(e) => {
                   if (!duration) return;
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                   onSeek(ratio * duration);
                 }}
-                className="flex-1 h-1.5 rounded-sm bg-white/15 overflow-hidden cursor-pointer"
+                className="relative flex-1 h-2 rounded-sm bg-white/15 cursor-pointer group"
               >
+                {hoverSeek && (
+                  <div
+                    className="absolute -top-7 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-900/95 border border-white/20 font-mono text-[10px] text-white pointer-events-none shadow-md tabular-nums"
+                    style={{ left: `${hoverSeek.pct}%` }}
+                  >
+                    {formatTime(hoverSeek.time)}
+                  </div>
+                )}
+                {hoverSeek && (
+                  <div
+                    className="absolute inset-y-0 left-0 bg-white/25 rounded-sm pointer-events-none"
+                    style={{ width: `${hoverSeek.pct}%` }}
+                  />
+                )}
                 <div
-                  className="h-full transition-all duration-100"
+                  className="relative h-full rounded-sm transition-all duration-100"
                   style={{
                     width: `${progressPct}%`,
                     backgroundColor: `rgb(${accent.join(',')})`,

@@ -66,8 +66,12 @@ export function useAudioEngine({
   initialAudioFx = DEFAULT_AUDIO_FX,
 }: UseAudioEngineOptions) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const xfadeAudioRef = useRef<HTMLAudioElement | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
   const sourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const xfadeSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const mainGainRef = useRef<GainNode | null>(null);
+  const xfadeGainRef = useRef<GainNode | null>(null);
   const filtersRef = useRef<BiquadFilterNode[]>([]);
   const bassBoostRef = useRef<BiquadFilterNode | null>(null);
   const lowpassRef = useRef<BiquadFilterNode | null>(null);
@@ -85,7 +89,8 @@ export function useAudioEngine({
   const crossfadeGainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const pendingSeekCleanupRef = useRef<(() => void) | null>(null);
-  const fadingOutNearEndRef = useRef(false);
+  const autoCrossfadedSrcRef = useRef<string | null>(null);
+  const xfadeStopTimerRef = useRef<number | null>(null);
   const recentRadioIdsRef = useRef<string[]>([]);
   const lastPositionSyncRef = useRef(0);
 
@@ -126,6 +131,14 @@ export function useAudioEngine({
     audioRef.current = audio;
   }
 
+  if (!xfadeAudioRef.current && typeof window !== 'undefined') {
+    const xaudio = new Audio();
+    xaudio.crossOrigin = 'anonymous';
+    xaudio.preload = 'auto';
+    xaudio.volume = initialVolume;
+    xfadeAudioRef.current = xaudio;
+  }
+
   const syncFxNodes = useCallback((fx: AudioFxSettings) => {
     if (bassBoostRef.current) {
       bassBoostRef.current.gain.value = fx.bassBoost ?? 0;
@@ -163,11 +176,12 @@ export function useAudioEngine({
       dryGainRef.current.gain.value = 1 - fx.reverbMix * 0.45;
       wetGainRef.current.gain.value = fx.reverbMix;
     }
-    if (audioRef.current) {
-      audioRef.current.playbackRate = fx.speed;
-      (
-        audioRef.current as HTMLAudioElement & { preservesPitch?: boolean }
-      ).preservesPitch = fx.preservesPitch;
+    for (const el of [audioRef.current, xfadeAudioRef.current]) {
+      if (el) {
+        el.playbackRate = fx.speed;
+        (el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
+          fx.preservesPitch;
+      }
     }
   }, []);
 
@@ -242,10 +256,27 @@ export function useAudioEngine({
       analyser.smoothingTimeConstant = 0.78;
       analyserRef.current = analyser;
 
-      let prevNode: AudioNode = source;
-      for (const filter of filters) {
-        prevNode.connect(filter);
-        prevNode = filter;
+      const mainGain = ctx.createGain();
+      mainGain.gain.value = 1;
+      mainGainRef.current = mainGain;
+
+      source.connect(mainGain);
+      mainGain.connect(filters[0]);
+
+      if (xfadeAudioRef.current) {
+        const xfadeSource = ctx.createMediaElementSource(xfadeAudioRef.current);
+        xfadeSourceRef.current = xfadeSource;
+        const xfadeGain = ctx.createGain();
+        xfadeGain.gain.value = 0;
+        xfadeGainRef.current = xfadeGain;
+        xfadeSource.connect(xfadeGain);
+        xfadeGain.connect(filters[0]);
+      }
+
+      let prevNode: AudioNode = filters[0];
+      for (let i = 1; i < filters.length; i++) {
+        prevNode.connect(filters[i]);
+        prevNode = filters[i];
       }
       prevNode.connect(bassBoost);
       bassBoost.connect(lowpass);
@@ -296,8 +327,9 @@ export function useAudioEngine({
   }, [audioFx, syncFxNodes]);
 
   useEffect(() => {
-    if (!audioRef.current) return;
-    audioRef.current.volume = muted ? 0 : volume;
+    const vol = muted ? 0 : volume;
+    if (audioRef.current) audioRef.current.volume = vol;
+    if (xfadeAudioRef.current) xfadeAudioRef.current.volume = vol;
   }, [volume, muted]);
 
   // Sleep timer countdown ticker with smooth 10s fadeout
@@ -404,6 +436,51 @@ export function useAudioEngine({
     [tracks, currentTrack, shuffle, repeat, autoRadio]
   );
 
+  const startOutgoingOverlap = useCallback(
+    (fadeDurationSec: number): boolean => {
+      const audio = audioRef.current;
+      const xaudio = xfadeAudioRef.current;
+      const ctx = ctxRef.current;
+      const xGain = xfadeGainRef.current;
+      if (!audio || !xaudio || !ctx || !xGain || fadeDurationSec <= 0) return false;
+      if (audio.paused || !audio.src) return false;
+      const remaining = Number.isFinite(audio.duration)
+        ? Math.max(0, audio.duration - audio.currentTime)
+        : fadeDurationSec;
+      if (remaining < 0.3) return false;
+
+      if (xfadeStopTimerRef.current) {
+        window.clearTimeout(xfadeStopTimerRef.current);
+        xfadeStopTimerRef.current = null;
+      }
+
+      const actualDur = Math.min(fadeDurationSec, remaining);
+      xaudio.pause();
+      xaudio.src = audio.src;
+      xaudio.playbackRate = audio.playbackRate;
+      (xaudio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
+        audioFx.preservesPitch;
+      xaudio.volume = muted ? 0 : volume;
+      xaudio.currentTime = audio.currentTime;
+
+      xGain.gain.cancelScheduledValues(ctx.currentTime);
+      xGain.gain.setValueAtTime(1, ctx.currentTime);
+      xGain.gain.linearRampToValueAtTime(0.001, ctx.currentTime + actualDur);
+
+      void xaudio.play().catch(() => {});
+      xfadeStopTimerRef.current = window.setTimeout(() => {
+        xaudio.pause();
+        if (ctxRef.current && xfadeGainRef.current) {
+          xfadeGainRef.current.gain.setValueAtTime(0, ctxRef.current.currentTime);
+        }
+        xfadeStopTimerRef.current = null;
+      }, Math.round(actualDur * 1000) + 80);
+
+      return true;
+    },
+    [audioFx.preservesPitch, muted, volume]
+  );
+
   const playTrack = useCallback(
     async (track: Track) => {
       const audio = audioRef.current;
@@ -412,20 +489,15 @@ export function useAudioEngine({
       clearPendingSeek();
 
       const ctx = ctxRef.current;
-      const cfGain = crossfadeGainRef.current;
+      const mGain = mainGainRef.current;
       const wasPlayingDifferent =
-        !audio.paused && audio.src && audio.src !== track.fileUrl;
-      const useNaturalFadeIn = fadingOutNearEndRef.current && crossfadeSec > 0;
-      fadingOutNearEndRef.current = false;
+        !audio.paused && Boolean(audio.src) && audio.src !== track.fileUrl;
+      const overlapDur =
+        wasPlayingDifferent && crossfadeSec > 0 ? crossfadeSec : 0;
+      const didOverlap =
+        overlapDur > 0 ? startOutgoingOverlap(overlapDur) : false;
 
-      if (ctx && cfGain && wasPlayingDifferent && crossfadeSec > 0 && !useNaturalFadeIn) {
-        // Gentle fast dip on manual skip when crossfade is enabled
-        const dip = Math.min(0.28, crossfadeSec * 0.15);
-        cfGain.gain.cancelScheduledValues(ctx.currentTime);
-        cfGain.gain.setValueAtTime(cfGain.gain.value, ctx.currentTime);
-        cfGain.gain.linearRampToValueAtTime(0.02, ctx.currentTime + dip);
-        await new Promise((r) => window.setTimeout(r, Math.round(dip * 1000)));
-      }
+      autoCrossfadedSrcRef.current = null;
 
       if (audio.src !== track.fileUrl) {
         audio.src = track.fileUrl;
@@ -435,6 +507,15 @@ export function useAudioEngine({
       audio.playbackRate = audioFx.speed;
       (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
         audioFx.preservesPitch;
+
+      if (ctx && mGain) {
+        mGain.gain.cancelScheduledValues(ctx.currentTime);
+        if (didOverlap) {
+          mGain.gain.setValueAtTime(0.001, ctx.currentTime);
+        } else {
+          mGain.gain.setValueAtTime(1, ctx.currentTime);
+        }
+      }
 
       recentRadioIdsRef.current = [
         track.id,
@@ -446,22 +527,15 @@ export function useAudioEngine({
       try {
         await audio.play();
         setIsPlaying(true);
-        if (ctx && cfGain) {
-          cfGain.gain.cancelScheduledValues(ctx.currentTime);
-          if (crossfadeSec > 0 && (useNaturalFadeIn || wasPlayingDifferent)) {
-            const fadeInDur = useNaturalFadeIn
-              ? Math.min(crossfadeSec, 4)
-              : Math.min(1.2, crossfadeSec * 0.45);
-            cfGain.gain.setValueAtTime(0.02, ctx.currentTime);
-            cfGain.gain.linearRampToValueAtTime(1, ctx.currentTime + fadeInDur);
-          } else {
-            cfGain.gain.setValueAtTime(1, ctx.currentTime);
-          }
+        if (ctx && mGain && didOverlap) {
+          mGain.gain.cancelScheduledValues(ctx.currentTime);
+          mGain.gain.setValueAtTime(0.001, ctx.currentTime);
+          mGain.gain.linearRampToValueAtTime(1, ctx.currentTime + overlapDur);
         }
       } catch {
-        if (ctx && cfGain) {
-          cfGain.gain.cancelScheduledValues(ctx.currentTime);
-          cfGain.gain.setValueAtTime(1, ctx.currentTime);
+        if (ctx && mGain) {
+          mGain.gain.cancelScheduledValues(ctx.currentTime);
+          mGain.gain.setValueAtTime(1, ctx.currentTime);
         }
         setIsPlaying(false);
         onPlaybackError?.(track);
@@ -470,6 +544,7 @@ export function useAudioEngine({
     [
       ensureAudioGraph,
       clearPendingSeek,
+      startOutgoingOverlap,
       onSelectTrack,
       onTrackStarted,
       onPlaybackError,
@@ -506,6 +581,11 @@ export function useAudioEngine({
       }
     } else {
       audio.pause();
+      xfadeAudioRef.current?.pause();
+      if (xfadeStopTimerRef.current) {
+        window.clearTimeout(xfadeStopTimerRef.current);
+        xfadeStopTimerRef.current = null;
+      }
       setIsPlaying(false);
     }
   }, [currentTrack, tracks, playTrack, ensureAudioGraph, clearPendingSeek, onPlaybackError]);
@@ -514,6 +594,7 @@ export function useAudioEngine({
     const audio = audioRef.current;
     if (!audio || !Number.isFinite(timeSec)) return;
     clearPendingSeek();
+    autoCrossfadedSrcRef.current = null;
     const clamped = Math.max(0, Math.min(timeSec, audio.duration || timeSec));
     audio.currentTime = clamped;
     setCurrentTime(clamped);
@@ -613,34 +694,24 @@ export function useAudioEngine({
     const onTimeUpdate = () => {
       setCurrentTime(audio.currentTime);
 
-      if (audio.currentTime < 1.2 && fadingOutNearEndRef.current) {
-        fadingOutNearEndRef.current = false;
-        const ctx = ctxRef.current;
-        const cfGain = crossfadeGainRef.current;
-        if (ctx && cfGain) {
-          cfGain.gain.cancelScheduledValues(ctx.currentTime);
-          cfGain.gain.setValueAtTime(1, ctx.currentTime);
-        }
+      if (audio.currentTime < 1.5 && autoCrossfadedSrcRef.current === audio.src) {
+        autoCrossfadedSrcRef.current = null;
       }
 
       if (
         crossfadeSec > 0 &&
-        !fadingOutNearEndRef.current &&
+        !audio.paused &&
+        audio.src &&
+        autoCrossfadedSrcRef.current !== audio.src &&
         Number.isFinite(audio.duration) &&
-        audio.duration > crossfadeSec + 1.5 &&
+        audio.duration > crossfadeSec + 2 &&
         repeat !== 'one' &&
         !sleepAfterTrack
       ) {
         const remaining = audio.duration - audio.currentTime;
-        if (remaining > 0.1 && remaining <= crossfadeSec) {
-          fadingOutNearEndRef.current = true;
-          const ctx = ctxRef.current;
-          const cfGain = crossfadeGainRef.current;
-          if (ctx && cfGain) {
-            cfGain.gain.cancelScheduledValues(ctx.currentTime);
-            cfGain.gain.setValueAtTime(cfGain.gain.value, ctx.currentTime);
-            cfGain.gain.linearRampToValueAtTime(0.02, ctx.currentTime + remaining);
-          }
+        if (remaining > 0.25 && remaining <= crossfadeSec) {
+          autoCrossfadedSrcRef.current = audio.src;
+          nextTrack();
         }
       }
 

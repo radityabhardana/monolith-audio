@@ -185,6 +185,9 @@ export function App() {
   const [zenOpen, setZenOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [bottomSeekHover, setBottomSeekHover] = useState<{ pct: number; time: number } | null>(
+    null
+  );
   const [installPrompt, setInstallPrompt] = useState<{
     prompt: () => Promise<void>;
     userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
@@ -1144,6 +1147,20 @@ export function App() {
       return out;
     });
   }, []);
+
+  const setLyricOffset = useCallback(
+    (trackKey: string, nextOffset: number) => {
+      setLyricOffsets((prev) => {
+        const next = Math.round(nextOffset * 100) / 100;
+        const out = { ...prev };
+        if (Math.abs(next) < 0.001) delete out[trackKey];
+        else out[trackKey] = next;
+        return out;
+      });
+      showToast(`Lirik disinkronkan (${nextOffset >= 0 ? '+' : ''}${nextOffset.toFixed(1)}s)`);
+    },
+    [showToast]
+  );
 
   const handleSaveMetadata = useCallback(
     (trackKey: string, override: TrackMetadataOverride) => {
@@ -3082,6 +3099,9 @@ export function App() {
                               onAdjustOffset={(delta) =>
                                 currentTrack && adjustLyricOffset(currentTrack.key, delta)
                               }
+                              onSetOffset={(val) =>
+                                currentTrack && setLyricOffset(currentTrack.key, val)
+                              }
                               compact
                             />
                           ) : rightTab === 'queue' ? (
@@ -3351,6 +3371,13 @@ export function App() {
         >
           {/* Interactive Full-Width Top Progress Strip */}
           <div
+            onMouseMove={(e) => {
+              if (!engine.duration) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              setBottomSeekHover({ pct: ratio * 100, time: ratio * engine.duration });
+            }}
+            onMouseLeave={() => setBottomSeekHover(null)}
             onClick={(e) => {
               if (!engine.duration) return;
               const rect = e.currentTarget.getBoundingClientRect();
@@ -3359,10 +3386,24 @@ export function App() {
             }}
             title="Seek"
             data-seek="true"
-            className="absolute -top-[2px] inset-x-0 h-[4px] bg-white/10 cursor-pointer group z-20"
+            className="absolute -top-[2px] inset-x-0 h-[5px] bg-white/10 cursor-pointer group z-20"
           >
+            {bottomSeekHover && (
+              <div
+                className="absolute -top-8 -translate-x-1/2 px-2 py-0.5 rounded-md bg-zinc-900/95 border border-white/20 font-mono text-[10px] text-white pointer-events-none shadow-lg tabular-nums"
+                style={{ left: `clamp(24px, ${bottomSeekHover.pct}%, calc(100% - 24px))` }}
+              >
+                {formatTime(bottomSeekHover.time)}
+              </div>
+            )}
+            {bottomSeekHover && (
+              <div
+                className="absolute inset-y-0 left-0 bg-white/25 pointer-events-none"
+                style={{ width: `${bottomSeekHover.pct}%` }}
+              />
+            )}
             <div
-              className="h-full transition-all duration-100"
+              className="relative h-full transition-all duration-100"
               style={{
                 width: `${progressPct}%`,
                 backgroundColor: `rgb(${accent.join(',')})`,
@@ -3564,6 +3605,24 @@ export function App() {
         onAdjustLyricOffset={(delta) =>
           currentTrack && adjustLyricOffset(currentTrack.key, delta)
         }
+        onSetLyricOffset={(val) =>
+          currentTrack && setLyricOffset(currentTrack.key, val)
+        }
+        queueTracks={queueTracks}
+        upNextTracks={upNextAutoTracks}
+        autoRadio={engine.autoRadio}
+        onToggleAutoRadio={() => {
+          engine.toggleAutoRadio();
+          showToast(
+            !engine.autoRadio
+              ? 'Auto-Radio aktif — memutar lagu acak saat antrean habis'
+              : 'Auto-Radio dimatikan'
+          );
+        }}
+        onPlayTrack={(t) => void engine.playTrack(t)}
+        onMoveQueue={engine.moveQueueItem}
+        onRemoveQueue={engine.removeFromQueue}
+        onClearQueue={engine.clearQueue}
       />
 
       {/* Spotlight Command Palette (Ctrl+K) */}
