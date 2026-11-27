@@ -29,12 +29,31 @@ function createReverbImpulse(ctx: AudioContext, duration = 2.1, decay = 2.6): Au
   const impulse = ctx.createBuffer(2, length, rate);
   for (let ch = 0; ch < 2; ch++) {
     const data = impulse.getChannelData(ch);
+    let lp = 0;
     for (let i = 0; i < length; i++) {
       const env = Math.pow(1 - i / length, decay);
-      data[i] = (Math.random() * 2 - 1) * env;
+      const raw = (Math.random() * 2 - 1) * env;
+      lp = lp * 0.62 + raw * 0.38;
+      data[i] = lp;
     }
   }
   return impulse;
+}
+
+function detectAudioMimeFromUrl(rawUrl: string): string | null {
+  const clean = rawUrl.split('?')[0].split('#')[0].toLowerCase();
+  if (clean.endsWith('.ogg') || clean.endsWith('.opus')) return 'audio/ogg';
+  if (clean.endsWith('.webm')) return 'audio/webm';
+  if (clean.endsWith('.m4a')) return 'audio/mp4';
+  if (clean.endsWith('.mp3')) return 'audio/mpeg';
+  if (clean.endsWith('.flac')) return 'audio/flac';
+  if (clean.endsWith('.wav')) return 'audio/wav';
+  return null;
+}
+
+function resolveOutputVolume(vol: number, isMuted: boolean): number {
+  if (isMuted) return 0;
+  return isNativeAndroid() ? 0.95 : vol;
 }
 
 interface UseAudioEngineOptions {
@@ -73,22 +92,27 @@ export function useAudioEngine({
   const xfadeSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const mainGainRef = useRef<GainNode | null>(null);
   const xfadeGainRef = useRef<GainNode | null>(null);
+  const summingGainRef = useRef<GainNode | null>(null);
   const filtersRef = useRef<BiquadFilterNode[]>([]);
   const bassBoostRef = useRef<BiquadFilterNode | null>(null);
   const lowpassRef = useRef<BiquadFilterNode | null>(null);
   const compressorRef = useRef<DynamicsCompressorNode | null>(null);
   const preampRef = useRef<GainNode | null>(null);
   const pannerRef = useRef<StereoPannerNode | null>(null);
+  const splitterRef = useRef<ChannelSplitterNode | null>(null);
+  const mergerRef = useRef<ChannelMergerNode | null>(null);
   const widthGainsRef = useRef<{
     ll: GainNode;
     rl: GainNode;
     lr: GainNode;
     rr: GainNode;
   } | null>(null);
+  const convolverRef = useRef<ConvolverNode | null>(null);
   const dryGainRef = useRef<GainNode | null>(null);
   const wetGainRef = useRef<GainNode | null>(null);
   const crossfadeGainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const topologyKeyRef = useRef<string>('');
   const pendingSeekCleanupRef = useRef<(() => void) | null>(null);
   const autoCrossfadedSrcRef = useRef<string | null>(null);
   const xfadeStopTimerRef = useRef<number | null>(null);
@@ -125,8 +149,15 @@ export function useAudioEngine({
     try {
       const res = await fetch(rawUrl);
       if (!res.ok) return rawUrl;
-      const blob = await res.blob();
-      if (!blob || blob.size === 0) return rawUrl;
+      const fetchedBlob = await res.blob();
+      if (!fetchedBlob || fetchedBlob.size === 0) return rawUrl;
+      const explicitMime =
+        !fetchedBlob.type || fetchedBlob.type === 'application/octet-stream'
+          ? detectAudioMimeFromUrl(rawUrl)
+          : null;
+      const blob = explicitMime
+        ? new Blob([fetchedBlob], { type: explicitMime })
+        : fetchedBlob;
       const blobUrl = URL.createObjectURL(blob);
       blobCacheRef.current.set(track.id, blobUrl);
       while (blobCacheRef.current.size > 3) {
@@ -179,7 +210,7 @@ export function useAudioEngine({
     const audio = new Audio();
     audio.crossOrigin = 'anonymous';
     audio.preload = 'metadata';
-    audio.volume = initialVolume;
+    audio.volume = resolveOutputVolume(initialVolume, false);
     audioRef.current = audio;
   }
 
@@ -187,55 +218,205 @@ export function useAudioEngine({
     const xaudio = new Audio();
     xaudio.crossOrigin = 'anonymous';
     xaudio.preload = 'auto';
-    xaudio.volume = initialVolume;
+    xaudio.volume = resolveOutputVolume(initialVolume, false);
     xfadeAudioRef.current = xaudio;
   }
 
-  const syncFxNodes = useCallback((fx: AudioFxSettings) => {
-    if (bassBoostRef.current) {
-      bassBoostRef.current.gain.value = fx.bassBoost ?? 0;
-    }
-    if (lowpassRef.current) {
-      lowpassRef.current.frequency.value = Math.max(2000, Math.min(20000, fx.lowpassHz ?? 20000));
-    }
-    if (compressorRef.current) {
-      const comp = compressorRef.current;
-      if (fx.compressor) {
-        comp.threshold.value = -20;
-        comp.knee.value = 12;
-        comp.ratio.value = 4;
-        comp.attack.value = 0.005;
-        comp.release.value = 0.18;
+  const syncAudioGraphAndParams = useCallback(
+    (bands: EQBand[], enabled: boolean, preampVal: number, fx: AudioFxSettings) => {
+      for (const el of [audioRef.current, xfadeAudioRef.current]) {
+        if (el) {
+          el.playbackRate = fx.speed;
+          (el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
+            fx.preservesPitch;
+        }
+      }
+
+      const ctx = ctxRef.current;
+      const summing = summingGainRef.current;
+      const crossfadeGain = crossfadeGainRef.current;
+      if (!ctx || !summing || !crossfadeGain) return;
+
+      const useEq = enabled && bands.some((b) => Math.abs(b.gain) > 0.05);
+      const useBassBoost = (fx.bassBoost ?? 0) > 0.05;
+      const useLowpass = (fx.lowpassHz ?? 20000) < 19500;
+      const maxEqBoostDb = useEq ? Math.max(0, ...bands.map((b) => b.gain)) : 0;
+      const totalBoostDb =
+        maxEqBoostDb +
+        (useBassBoost ? (fx.bassBoost ?? 0) * 0.75 : 0) +
+        (enabled && preampVal > 1 ? 20 * Math.log10(preampVal) : 0);
+      const autoHeadroomLinear =
+        totalBoostDb > 0.5
+          ? Math.pow(10, -Math.min(6, totalBoostDb * 0.55) / 20)
+          : 1;
+      const effectivePreamp = (enabled ? preampVal : 1) * autoHeadroomLinear;
+      const usePreamp = Math.abs(effectivePreamp - 1) > 0.005;
+      const useUserCompressor = Boolean(fx.compressor);
+      const useSafetyLimiter = !useUserCompressor && totalBoostDb > 0.5;
+      const useCompressor = useUserCompressor || useSafetyLimiter;
+      const usePanner = Math.abs(fx.pan) >= 0.01;
+      const useStereoWidth = Math.abs((fx.stereoWidth ?? 1) - 1) >= 0.02;
+      const useReverb = (fx.reverbMix ?? 0) > 0.005;
+
+      filtersRef.current.forEach((filter, idx) => {
+        filter.gain.value = enabled ? bands[idx]?.gain ?? 0 : 0;
+      });
+      if (bassBoostRef.current) {
+        bassBoostRef.current.gain.value = fx.bassBoost ?? 0;
+      }
+      if (lowpassRef.current) {
+        lowpassRef.current.frequency.value = Math.max(
+          2000,
+          Math.min(20000, fx.lowpassHz ?? 20000)
+        );
+      }
+      if (preampRef.current) {
+        preampRef.current.gain.value = effectivePreamp;
+      }
+      if (compressorRef.current) {
+        const comp = compressorRef.current;
+        if (useUserCompressor) {
+          comp.threshold.value = -20;
+          comp.knee.value = 12;
+          comp.ratio.value = 4;
+          comp.attack.value = 0.005;
+          comp.release.value = 0.18;
+        } else if (useSafetyLimiter) {
+          comp.threshold.value = -1.2;
+          comp.knee.value = 6;
+          comp.ratio.value = 12;
+          comp.attack.value = 0.002;
+          comp.release.value = 0.12;
+        } else {
+          comp.threshold.value = 0;
+          comp.knee.value = 0;
+          comp.ratio.value = 1;
+        }
+      }
+      if (pannerRef.current) {
+        pannerRef.current.pan.value = fx.pan;
+      }
+      if (widthGainsRef.current) {
+        const w = fx.stereoWidth ?? 1;
+        const same = (1 + w) / 2;
+        const cross = (1 - w) / 2;
+        widthGainsRef.current.ll.gain.value = same;
+        widthGainsRef.current.rr.gain.value = same;
+        widthGainsRef.current.rl.gain.value = cross;
+        widthGainsRef.current.lr.gain.value = cross;
+      }
+      if (dryGainRef.current && wetGainRef.current) {
+        dryGainRef.current.gain.value = 1 - fx.reverbMix * 0.45;
+        wetGainRef.current.gain.value = fx.reverbMix;
+      }
+
+      const topologyKey = [
+        useEq,
+        useBassBoost,
+        useLowpass,
+        usePreamp,
+        useCompressor,
+        usePanner,
+        useStereoWidth,
+        useReverb,
+      ]
+        .map((v) => (v ? '1' : '0'))
+        .join('');
+      if (topologyKey === topologyKeyRef.current) return;
+
+      const safeDisconnect = (node: AudioNode | null | undefined) => {
+        if (!node) return;
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore already-disconnected nodes
+        }
+      };
+
+      safeDisconnect(summing);
+      filtersRef.current.forEach(safeDisconnect);
+      safeDisconnect(bassBoostRef.current);
+      safeDisconnect(lowpassRef.current);
+      safeDisconnect(preampRef.current);
+      safeDisconnect(compressorRef.current);
+      safeDisconnect(pannerRef.current);
+      safeDisconnect(splitterRef.current);
+      if (widthGainsRef.current) {
+        safeDisconnect(widthGainsRef.current.ll);
+        safeDisconnect(widthGainsRef.current.rl);
+        safeDisconnect(widthGainsRef.current.lr);
+        safeDisconnect(widthGainsRef.current.rr);
+      }
+      safeDisconnect(mergerRef.current);
+      safeDisconnect(convolverRef.current);
+      safeDisconnect(dryGainRef.current);
+      safeDisconnect(wetGainRef.current);
+
+      let tail: AudioNode = summing;
+      if (useEq && filtersRef.current.length > 0) {
+        for (const f of filtersRef.current) {
+          tail.connect(f);
+          tail = f;
+        }
+      }
+      if (useBassBoost && bassBoostRef.current) {
+        tail.connect(bassBoostRef.current);
+        tail = bassBoostRef.current;
+      }
+      if (useLowpass && lowpassRef.current) {
+        tail.connect(lowpassRef.current);
+        tail = lowpassRef.current;
+      }
+      if (usePreamp && preampRef.current) {
+        tail.connect(preampRef.current);
+        tail = preampRef.current;
+      }
+      if (useCompressor && compressorRef.current) {
+        tail.connect(compressorRef.current);
+        tail = compressorRef.current;
+      }
+      if (usePanner && pannerRef.current) {
+        tail.connect(pannerRef.current);
+        tail = pannerRef.current;
+      }
+      if (
+        useStereoWidth &&
+        splitterRef.current &&
+        mergerRef.current &&
+        widthGainsRef.current
+      ) {
+        const splitter = splitterRef.current;
+        const merger = mergerRef.current;
+        const { ll, rl, lr, rr } = widthGainsRef.current;
+        tail.connect(splitter);
+        splitter.connect(ll, 0);
+        splitter.connect(rl, 1);
+        splitter.connect(lr, 0);
+        splitter.connect(rr, 1);
+        ll.connect(merger, 0, 0);
+        rl.connect(merger, 0, 0);
+        lr.connect(merger, 0, 1);
+        rr.connect(merger, 0, 1);
+        tail = merger;
+      }
+      if (useReverb && dryGainRef.current && wetGainRef.current) {
+        if (!convolverRef.current) {
+          const convolver = ctx.createConvolver();
+          convolver.buffer = createReverbImpulse(ctx);
+          convolverRef.current = convolver;
+        }
+        tail.connect(dryGainRef.current);
+        dryGainRef.current.connect(crossfadeGain);
+        tail.connect(convolverRef.current);
+        convolverRef.current.connect(wetGainRef.current);
+        wetGainRef.current.connect(crossfadeGain);
       } else {
-        comp.threshold.value = 0;
-        comp.knee.value = 0;
-        comp.ratio.value = 1;
+        tail.connect(crossfadeGain);
       }
-    }
-    if (pannerRef.current) {
-      pannerRef.current.pan.value = fx.pan;
-    }
-    if (widthGainsRef.current) {
-      const w = fx.stereoWidth ?? 1;
-      const same = (1 + w) / 2;
-      const cross = (1 - w) / 2;
-      widthGainsRef.current.ll.gain.value = same;
-      widthGainsRef.current.rr.gain.value = same;
-      widthGainsRef.current.rl.gain.value = cross;
-      widthGainsRef.current.lr.gain.value = cross;
-    }
-    if (dryGainRef.current && wetGainRef.current) {
-      dryGainRef.current.gain.value = 1 - fx.reverbMix * 0.45;
-      wetGainRef.current.gain.value = fx.reverbMix;
-    }
-    for (const el of [audioRef.current, xfadeAudioRef.current]) {
-      if (el) {
-        el.playbackRate = fx.speed;
-        (el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
-          fx.preservesPitch;
-      }
-    }
-  }, []);
+      topologyKeyRef.current = topologyKey;
+    },
+    []
+  );
 
   const ensureAudioGraph = useCallback(() => {
     const audio = audioRef.current;
@@ -246,11 +427,20 @@ export function useAudioEngine({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext })
           .webkitAudioContext;
-      const ctx = new AudioCtx();
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ latencyHint: 'playback' });
+      } catch {
+        ctx = new AudioCtx();
+      }
       ctxRef.current = ctx;
 
       const source = ctx.createMediaElementSource(audio);
       sourceRef.current = source;
+
+      const summingGain = ctx.createGain();
+      summingGain.gain.value = 1;
+      summingGainRef.current = summingGain;
 
       const filters = DEFAULT_EQ_BANDS.map((band, idx) => {
         const filter = ctx.createBiquadFilter();
@@ -283,15 +473,14 @@ export function useAudioEngine({
       pannerRef.current = panner;
 
       const splitter = ctx.createChannelSplitter(2);
+      splitterRef.current = splitter;
       const merger = ctx.createChannelMerger(2);
+      mergerRef.current = merger;
       const ll = ctx.createGain();
       const rl = ctx.createGain();
       const lr = ctx.createGain();
       const rr = ctx.createGain();
       widthGainsRef.current = { ll, rl, lr, rr };
-
-      const convolver = ctx.createConvolver();
-      convolver.buffer = createReverbImpulse(ctx);
 
       const dryGain = ctx.createGain();
       dryGainRef.current = dryGain;
@@ -313,7 +502,7 @@ export function useAudioEngine({
       mainGainRef.current = mainGain;
 
       source.connect(mainGain);
-      mainGain.connect(filters[0]);
+      mainGain.connect(summingGain);
 
       if (xfadeAudioRef.current) {
         const xfadeSource = ctx.createMediaElementSource(xfadeAudioRef.current);
@@ -322,74 +511,38 @@ export function useAudioEngine({
         xfadeGain.gain.value = 0;
         xfadeGainRef.current = xfadeGain;
         xfadeSource.connect(xfadeGain);
-        xfadeGain.connect(filters[0]);
+        xfadeGain.connect(summingGain);
       }
-
-      let prevNode: AudioNode = filters[0];
-      for (let i = 1; i < filters.length; i++) {
-        prevNode.connect(filters[i]);
-        prevNode = filters[i];
-      }
-      prevNode.connect(bassBoost);
-      bassBoost.connect(lowpass);
-      lowpass.connect(preamp);
-      preamp.connect(compressor);
-      compressor.connect(panner);
-
-      panner.connect(splitter);
-      splitter.connect(ll, 0);
-      splitter.connect(rl, 1);
-      splitter.connect(lr, 0);
-      splitter.connect(rr, 1);
-      ll.connect(merger, 0, 0);
-      rl.connect(merger, 0, 0);
-      lr.connect(merger, 0, 1);
-      rr.connect(merger, 0, 1);
-
-      // Dry + Reverb parallel mix -> Crossfade stage -> Analyser -> Destination
-      merger.connect(dryGain);
-      dryGain.connect(crossfadeGain);
-
-      merger.connect(convolver);
-      convolver.connect(wetGain);
-      wetGain.connect(crossfadeGain);
 
       crossfadeGain.connect(analyser);
       analyser.connect(ctx.destination);
-      syncFxNodes(audioFx);
+      topologyKeyRef.current = '';
+      syncAudioGraphAndParams(eqBands, eqEnabled, eqPreamp, audioFx);
     }
 
     if (ctxRef.current.state === 'suspended') {
       void ctxRef.current.resume();
     }
-  }, [eqBands, eqEnabled, eqPreamp, audioFx, syncFxNodes]);
+  }, [eqBands, eqEnabled, eqPreamp, audioFx, syncAudioGraphAndParams]);
 
-  // Sync EQ & Spatial DSP nodes
+  // Sync EQ, Spatial DSP params, headroom & clean zero-DSP bypass routing
   useEffect(() => {
-    if (preampRef.current) {
-      preampRef.current.gain.value = eqEnabled ? eqPreamp : 1;
-    }
-    filtersRef.current.forEach((filter, idx) => {
-      filter.gain.value = eqEnabled ? eqBands[idx]?.gain ?? 0 : 0;
-    });
-  }, [eqBands, eqEnabled, eqPreamp]);
+    syncAudioGraphAndParams(eqBands, eqEnabled, eqPreamp, audioFx);
+  }, [eqBands, eqEnabled, eqPreamp, audioFx, syncAudioGraphAndParams]);
 
   useEffect(() => {
-    syncFxNodes(audioFx);
-  }, [audioFx, syncFxNodes]);
-
-  useEffect(() => {
-    const vol = muted ? 0 : volume;
+    const vol = resolveOutputVolume(volume, muted);
     if (audioRef.current) audioRef.current.volume = vol;
     if (xfadeAudioRef.current) xfadeAudioRef.current.volume = vol;
   }, [volume, muted]);
 
   // Sleep timer countdown ticker with smooth 10s fadeout
   useEffect(() => {
+    const baseVol = resolveOutputVolume(volume, muted);
     if (!sleepEndTime) {
       setSleepRemainingSec(null);
       if (audioRef.current) {
-        audioRef.current.volume = muted ? 0 : volume;
+        audioRef.current.volume = baseVol;
       }
       return;
     }
@@ -398,14 +551,14 @@ export function useAudioEngine({
       setSleepRemainingSec(rem);
       if (audioRef.current && !muted) {
         if (rem <= 10 && rem > 0) {
-          audioRef.current.volume = volume * (rem / 10);
+          audioRef.current.volume = baseVol * (rem / 10);
         } else if (rem > 10) {
-          audioRef.current.volume = volume;
+          audioRef.current.volume = baseVol;
         }
       }
       if (rem <= 0) {
         audioRef.current?.pause();
-        if (audioRef.current) audioRef.current.volume = muted ? 0 : volume;
+        if (audioRef.current) audioRef.current.volume = baseVol;
         setIsPlaying(false);
         setSleepEndTime(null);
       }
@@ -512,7 +665,7 @@ export function useAudioEngine({
       xaudio.playbackRate = audio.playbackRate;
       (xaudio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
         audioFx.preservesPitch;
-      xaudio.volume = muted ? 0 : volume;
+      xaudio.volume = resolveOutputVolume(volume, muted);
       xaudio.currentTime = audio.currentTime;
 
       xGain.gain.cancelScheduledValues(ctx.currentTime);

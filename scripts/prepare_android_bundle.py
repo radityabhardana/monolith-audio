@@ -1,4 +1,4 @@
-"""Transcode inbox MP3s into compact AAC .m4a + extract resized covers and app state for Android APK bundling."""
+"""Transcode inbox MP3s into 160 kbps VBR 48 kHz Opus (.ogg) + extract resized covers and app state for Android APK bundling."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import colorsys
 import glob
@@ -66,22 +66,24 @@ def process_entry(entry: dict) -> dict:
     if not src_mp3.exists():
         raise FileNotFoundError(f"Missing MP3: {src_mp3}")
 
-    out_m4a = AUDIO_DIR / f"{vid}.m4a"
-    if not out_m4a.exists() or out_m4a.stat().st_size == 0:
-        tmp_m4a = AUDIO_DIR / f"{vid}.tmp.m4a"
+    out_ogg = AUDIO_DIR / f"{vid}.ogg"
+    if not out_ogg.exists() or out_ogg.stat().st_size == 0:
+        tmp_ogg = AUDIO_DIR / f"{vid}.tmp.ogg"
         cmd = [
             FFMPEG, "-y", "-v", "error",
             "-i", str(src_mp3),
             "-vn",
-            "-c:a", "aac",
-            "-b:a", "96k",
+            "-c:a", "libopus",
+            "-b:a", "160k",
+            "-vbr", "on",
+            "-compression_level", "10",
+            "-application", "audio",
             "-ac", "2",
-            "-ar", "44100",
-            "-movflags", "+faststart",
-            str(tmp_m4a),
+            "-ar", "48000",
+            str(tmp_ogg),
         ]
         subprocess.run(cmd, check=True, creationflags=NO_WINDOW)
-        shutil.move(str(tmp_m4a), str(out_m4a))
+        shutil.move(str(tmp_ogg), str(out_ogg))
 
     cover_rel = None
     out_cover = COVERS_DIR / f"{vid}.jpg"
@@ -113,7 +115,9 @@ def process_entry(entry: dict) -> dict:
 
     return {
         "id": vid,
-        "file": f"{vid}.m4a",
+        "file": f"{vid}.ogg",
+        "format": "OPUS",
+        "bitrate": "160 kbps",
         "cover": cover_rel,
         "duration": entry.get("duration") or 0,
         "title": entry.get("title") or vid,
@@ -148,6 +152,11 @@ def main() -> None:
             if done % 20 == 0 or done == total:
                 print(f"Processed {done}/{total} tracks...")
 
+    expected_files = {f"{e['id']}.ogg" for e in entries}
+    for stale in AUDIO_DIR.iterdir():
+        if stale.is_file() and stale.name not in expected_files:
+            stale.unlink(missing_ok=True)
+
     ordered_manifest = [results_by_id[e["id"]] for e in entries]
     with (OUT_DIR / "manifest.json").open("w", encoding="utf-8") as f:
         json.dump(ordered_manifest, f, ensure_ascii=False)
@@ -167,7 +176,7 @@ def main() -> None:
     with (OUT_DIR / "state.json").open("w", encoding="utf-8") as f:
         json.dump(state_payload, f, ensure_ascii=False)
 
-    audio_bytes = sum(p.stat().st_size for p in AUDIO_DIR.glob("*.m4a"))
+    audio_bytes = sum(p.stat().st_size for p in AUDIO_DIR.glob("*.ogg"))
     cover_bytes = sum(p.stat().st_size for p in COVERS_DIR.glob("*.jpg"))
     print(
         f"Bundle ready: {len(ordered_manifest)} tracks, "

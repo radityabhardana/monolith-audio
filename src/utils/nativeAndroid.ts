@@ -41,6 +41,8 @@ export function isNativeAndroid(): boolean {
 interface BundledManifestEntry {
   id: string;
   file: string;
+  format?: AudioFormat;
+  bitrate?: string;
   cover?: string | null;
   duration?: number;
   title?: string;
@@ -86,8 +88,8 @@ export async function loadBundledAndroidLibrary(): Promise<{
         fileUrl: `bundled/audio/${entry.file}`,
         coverUrl: entry.cover ? `bundled/covers/${entry.cover}` : null,
         accentColor: rgb,
-        format: 'M4A',
-        bitrate: '96 kbps',
+        format: entry.format || detectAudioFormat(entry.file),
+        bitrate: entry.bitrate || '160 kbps',
         lyrics: entry.lyrics ? parseLrc(entry.lyrics) : [],
         liked: false,
         addedAt: now - idx,
