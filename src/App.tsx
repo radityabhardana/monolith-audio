@@ -1036,6 +1036,10 @@ export function App() {
           album: entry.album || track.album,
           duration: entry.duration || track.duration,
           lyrics: entry.lyrics ? parseLrc(entry.lyrics) : track.lyrics,
+          loudnessGainDb:
+            typeof entry.loudnessGainDb === 'number'
+              ? entry.loudnessGainDb
+              : track.loudnessGainDb,
         };
       });
       setTracks((prev) => {

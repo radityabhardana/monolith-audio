@@ -12,6 +12,7 @@ export interface InboxEntry {
   album?: string;
   lyrics?: string;
   source?: string;
+  loudnessGainDb?: number;
 }
 
 // playlist identity that survives the ?si= tracking param the user may paste
@@ -109,6 +110,12 @@ export async function syncInbox(
         if (entry.album) track.album = entry.album;
         if (entry.duration) track.duration = entry.duration;
         if (entry.lyrics) track.lyrics = parseLrc(entry.lyrics);
+        if (
+          typeof entry.loudnessGainDb === 'number' &&
+          Number.isFinite(entry.loudnessGainDb)
+        ) {
+          track.loudnessGainDb = entry.loudnessGainDb;
+        }
         results[idx] = { track, stored: { key, file, addedAt: now } };
         accepted = true;
       } catch {

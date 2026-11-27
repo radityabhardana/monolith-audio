@@ -32,6 +32,7 @@ export const DEFAULT_AUDIO_FX: AudioFxSettings = {
   lowpassHz: 20000,
   crossfadeSec: 0,
   autoRadio: false,
+  normalizeLoudness: true,
 };
 
 export const DEFAULT_PREFS: UserPreferences = {

@@ -138,6 +138,7 @@ export const AudioFxPanel: React.FC<AudioFxPanelProps> = ({
   const bassBoost = audioFx.bassBoost ?? 0;
   const stereoWidth = audioFx.stereoWidth ?? 1;
   const compressor = Boolean(audioFx.compressor);
+  const normalizeLoudness = audioFx.normalizeLoudness ?? true;
   const lowpassHz = audioFx.lowpassHz ?? 20000;
   const crossfadeSec = audioFx.crossfadeSec ?? 0;
 
@@ -384,6 +385,7 @@ export const AudioFxPanel: React.FC<AudioFxPanelProps> = ({
 
   const signalChain = useMemo(
     () => [
+      { label: 'YT -14 LUFS', active: normalizeLoudness },
       { label: '5-Band EQ', active: enabled && bands.some((b) => Math.abs(b.gain) > 0.05) },
       { label: `Sub +${bassBoost.toFixed(0)}dB`, active: bassBoost > 0 },
       { label: lowpassHz < 19500 ? `Hi-Cut ${(lowpassHz / 1000).toFixed(1)}k` : 'Full Range', active: lowpassHz < 19500 },
@@ -393,7 +395,7 @@ export const AudioFxPanel: React.FC<AudioFxPanelProps> = ({
       { label: `${audioFx.speed.toFixed(2)}×`, active: Math.abs(audioFx.speed - 1) >= 0.02 },
       { label: crossfadeSec > 0 ? `Fade ${crossfadeSec}s` : 'Crossfade', active: crossfadeSec > 0 },
     ],
-    [audioFx.reverbMix, audioFx.speed, bands, bassBoost, compressor, crossfadeSec, enabled, lowpassHz, stereoWidth]
+    [audioFx.reverbMix, audioFx.speed, bands, bassBoost, compressor, crossfadeSec, enabled, lowpassHz, normalizeLoudness, stereoWidth]
   );
 
   const activeNodeCount = signalChain.filter((s) => s.active).length;
@@ -834,9 +836,30 @@ export const AudioFxPanel: React.FC<AudioFxPanelProps> = ({
 
               <div className="flex items-center justify-between gap-3 rounded-xl bg-black/30 border border-white/[0.06] px-3 py-2.5">
                 <div className="min-w-0">
-                  <p className="text-xs font-medium text-zinc-200">Loudness Normalizer</p>
+                  <p className="text-xs font-medium text-zinc-200">YouTube -14 LUFS Normalize</p>
                   <p className="text-[10px] text-zinc-500">
-                    Evens out volume swings across tracks
+                    Prevents digital clipping & matches YT Music loudness
+                  </p>
+                </div>
+                <button
+                  onClick={() =>
+                    onChangeAudioFx({ ...audioFx, normalizeLoudness: !normalizeLoudness })
+                  }
+                  className={`shrink-0 px-3 py-1 rounded-full border text-xs font-semibold transition ${
+                    normalizeLoudness
+                      ? 'bg-white text-zinc-950 border-white'
+                      : 'bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {normalizeLoudness ? 'Active' : 'Off'}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-xl bg-black/30 border border-white/[0.06] px-3 py-2.5">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-zinc-200">Dynamics Compressor</p>
+                  <p className="text-[10px] text-zinc-500">
+                    Soft 3:1 bus compression for extra punch
                   </p>
                 </div>
                 <button

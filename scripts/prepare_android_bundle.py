@@ -5,6 +5,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,30 @@ def compute_dominant_rgb(image_path: Path) -> list[int]:
         return [212, 212, 216]
 
 
+def measure_loudness_gain_db(audio_path: Path) -> float:
+    """Measure integrated LUFS + true peak and compute YouTube-style -14 LUFS gain."""
+    try:
+        cmd = [
+            FFMPEG, "-hide_banner", "-nostats", "-i", str(audio_path),
+            "-af", "ebur128=peak=true:framelog=quiet",
+            "-f", "null", "NUL" if os.name == "nt" else "/dev/null",
+        ]
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW,
+        )
+        i_matches = re.findall(r"^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", res.stderr, re.M)
+        tp_matches = re.findall(r"^\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", res.stderr, re.M)
+        if not i_matches or not tp_matches:
+            return -2.5
+        lufs = float(i_matches[-1])
+        true_peak = float(tp_matches[-1])
+        gain_db = min(0.0, -14.0 - lufs, -1.0 - true_peak)
+        return max(-14.0, round(gain_db, 2))
+    except Exception:
+        return -2.5
+
+
 def process_entry(entry: dict) -> dict:
     vid = entry["id"]
     src_mp3 = INBOX_DIR / entry["file"]
@@ -113,11 +138,19 @@ def process_entry(entry: dict) -> dict:
         cover_rel = f"{vid}.jpg"
         accent = compute_dominant_rgb(out_cover)
 
+    raw_gain = entry.get("loudnessGainDb")
+    gain_db = (
+        float(raw_gain)
+        if isinstance(raw_gain, (int, float))
+        else measure_loudness_gain_db(src_mp3)
+    )
+
     return {
         "id": vid,
         "file": f"{vid}.ogg",
         "format": "OPUS",
         "bitrate": "160 kbps",
+        "loudnessGainDb": gain_db,
         "cover": cover_rel,
         "duration": entry.get("duration") or 0,
         "title": entry.get("title") or vid,
@@ -160,6 +193,27 @@ def main() -> None:
     ordered_manifest = [results_by_id[e["id"]] for e in entries]
     with (OUT_DIR / "manifest.json").open("w", encoding="utf-8") as f:
         json.dump(ordered_manifest, f, ensure_ascii=False)
+
+    # Backfill per-track -14 LUFS loudnessGainDb into public/inbox/manifest.json for the web player
+    gain_by_id = {m["id"]: m["loudnessGainDb"] for m in ordered_manifest}
+    inbox_changed = False
+    for entry in entries:
+        vid = entry.get("id")
+        if vid in gain_by_id and entry.get("loudnessGainDb") != gain_by_id[vid]:
+            entry["loudnessGainDb"] = gain_by_id[vid]
+            inbox_changed = True
+    if inbox_changed:
+        tmp_manifest = MANIFEST_PATH.with_suffix(".tmp.json")
+        with tmp_manifest.open("w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_manifest, MANIFEST_PATH)
+
+    gains = list(gain_by_id.values())
+    attenuated = sum(1 for g in gains if g < 0.0)
+    print(
+        f"Loudness (-14 LUFS / -1.0 dBTP): {attenuated}/{len(gains)} attenuated "
+        f"(min {min(gains):.2f} dB, max {max(gains):.2f} dB)"
+    )
 
     state_payload: dict = {"playlists": [], "likedKeys": []}
     if APP_STATE_PATH.exists():

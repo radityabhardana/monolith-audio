@@ -51,6 +51,7 @@ interface BundledManifestEntry {
   lyrics?: string;
   accentColor?: [number, number, number];
   source?: string;
+  loudnessGainDb?: number;
 }
 
 export async function loadBundledAndroidLibrary(): Promise<{
@@ -94,6 +95,11 @@ export async function loadBundledAndroidLibrary(): Promise<{
         liked: false,
         addedAt: now - idx,
         fileName: entry.file,
+        loudnessGainDb:
+          typeof entry.loudnessGainDb === 'number' &&
+          Number.isFinite(entry.loudnessGainDb)
+            ? entry.loudnessGainDb
+            : undefined,
       };
     });
 

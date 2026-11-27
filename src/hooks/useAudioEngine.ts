@@ -53,7 +53,21 @@ function detectAudioMimeFromUrl(rawUrl: string): string | null {
 
 function resolveOutputVolume(vol: number, isMuted: boolean): number {
   if (isMuted) return 0;
-  return isNativeAndroid() ? 0.95 : vol;
+  return isNativeAndroid() ? 0.98 : vol;
+}
+
+function getTrackNormLinear(
+  track: Track | null | undefined,
+  normalizeEnabled: boolean
+): number {
+  if (!normalizeEnabled) return 1;
+  if (
+    typeof track?.loudnessGainDb === 'number' &&
+    Number.isFinite(track.loudnessGainDb)
+  ) {
+    return Math.pow(10, Math.min(0, Math.max(-14, track.loudnessGainDb)) / 20);
+  }
+  return Math.pow(10, -2.5 / 20);
 }
 
 interface UseAudioEngineOptions {
@@ -118,6 +132,13 @@ export function useAudioEngine({
   const xfadeStopTimerRef = useRef<number | null>(null);
   const loadedTrackIdRef = useRef<string | null>(null);
   const playReqIdRef = useRef(0);
+  const currentNormLinearRef = useRef(1);
+  const activeTrackRef = useRef<Track | null>(currentTrack);
+  activeTrackRef.current = currentTrack;
+  const xfadeRampRef = useRef<{ trackId: string; untilMs: number }>({
+    trackId: '',
+    untilMs: 0,
+  });
   const blobCacheRef = useRef<Map<string, string>>(new Map());
   const recentRadioIdsRef = useRef<string[]>([]);
   const lastPositionSyncRef = useRef(0);
@@ -246,14 +267,12 @@ export function useAudioEngine({
         (useBassBoost ? (fx.bassBoost ?? 0) * 0.75 : 0) +
         (enabled && preampVal > 1 ? 20 * Math.log10(preampVal) : 0);
       const autoHeadroomLinear =
-        totalBoostDb > 0.5
-          ? Math.pow(10, -Math.min(6, totalBoostDb * 0.55) / 20)
+        totalBoostDb > 0.25
+          ? Math.pow(10, -Math.min(12, totalBoostDb) / 20)
           : 1;
       const effectivePreamp = (enabled ? preampVal : 1) * autoHeadroomLinear;
       const usePreamp = Math.abs(effectivePreamp - 1) > 0.005;
-      const useUserCompressor = Boolean(fx.compressor);
-      const useSafetyLimiter = !useUserCompressor && totalBoostDb > 0.5;
-      const useCompressor = useUserCompressor || useSafetyLimiter;
+      const useCompressor = Boolean(fx.compressor);
       const usePanner = Math.abs(fx.pan) >= 0.01;
       const useStereoWidth = Math.abs((fx.stereoWidth ?? 1) - 1) >= 0.02;
       const useReverb = (fx.reverbMix ?? 0) > 0.005;
@@ -275,18 +294,12 @@ export function useAudioEngine({
       }
       if (compressorRef.current) {
         const comp = compressorRef.current;
-        if (useUserCompressor) {
-          comp.threshold.value = -20;
-          comp.knee.value = 12;
-          comp.ratio.value = 4;
-          comp.attack.value = 0.005;
-          comp.release.value = 0.18;
-        } else if (useSafetyLimiter) {
-          comp.threshold.value = -1.2;
-          comp.knee.value = 6;
-          comp.ratio.value = 12;
-          comp.attack.value = 0.002;
-          comp.release.value = 0.12;
+        if (useCompressor) {
+          comp.threshold.value = -16;
+          comp.knee.value = 18;
+          comp.ratio.value = 3;
+          comp.attack.value = 0.015;
+          comp.release.value = 0.25;
         } else {
           comp.threshold.value = 0;
           comp.knee.value = 0;
@@ -446,7 +459,7 @@ export function useAudioEngine({
         const filter = ctx.createBiquadFilter();
         filter.type = band.type;
         filter.frequency.value = band.freq;
-        filter.Q.value = 1.1;
+        filter.Q.value = band.type === 'peaking' ? 0.85 : 0.707;
         filter.gain.value = eqEnabled ? eqBands[idx]?.gain ?? 0 : 0;
         return filter;
       });
@@ -498,7 +511,12 @@ export function useAudioEngine({
       analyserRef.current = analyser;
 
       const mainGain = ctx.createGain();
-      mainGain.gain.value = 1;
+      const initialNorm = getTrackNormLinear(
+        activeTrackRef.current,
+        audioFx.normalizeLoudness ?? true
+      );
+      currentNormLinearRef.current = initialNorm;
+      mainGain.gain.value = initialNorm;
       mainGainRef.current = mainGain;
 
       source.connect(mainGain);
@@ -529,6 +547,25 @@ export function useAudioEngine({
   useEffect(() => {
     syncAudioGraphAndParams(eqBands, eqEnabled, eqPreamp, audioFx);
   }, [eqBands, eqEnabled, eqPreamp, audioFx, syncAudioGraphAndParams]);
+
+  // Keep per-track -14 LUFS loudness normalization up to date (incl. post-load hydration or UI toggle)
+  useEffect(() => {
+    const targetNorm = getTrackNormLinear(
+      currentTrack,
+      audioFx.normalizeLoudness ?? true
+    );
+    currentNormLinearRef.current = targetNorm;
+    const ctx = ctxRef.current;
+    const mGain = mainGainRef.current;
+    if (!ctx || !mGain) return;
+    if (
+      xfadeRampRef.current.trackId === currentTrack?.id &&
+      Date.now() < xfadeRampRef.current.untilMs
+    ) {
+      return;
+    }
+    mGain.gain.setTargetAtTime(targetNorm, ctx.currentTime, 0.025);
+  }, [currentTrack, audioFx.normalizeLoudness]);
 
   useEffect(() => {
     const vol = resolveOutputVolume(volume, muted);
@@ -669,7 +706,7 @@ export function useAudioEngine({
       xaudio.currentTime = audio.currentTime;
 
       xGain.gain.cancelScheduledValues(ctx.currentTime);
-      xGain.gain.setValueAtTime(1, ctx.currentTime);
+      xGain.gain.setValueAtTime(currentNormLinearRef.current, ctx.currentTime);
       xGain.gain.linearRampToValueAtTime(0.001, ctx.currentTime + actualDur);
 
       void xaudio.play().catch(() => {});
@@ -688,6 +725,7 @@ export function useAudioEngine({
 
   const pauseAllAudio = useCallback(() => {
     playReqIdRef.current += 1;
+    xfadeRampRef.current = { trackId: '', untilMs: 0 };
     audioRef.current?.pause();
     xfadeAudioRef.current?.pause();
     if (xfadeStopTimerRef.current) {
@@ -696,7 +734,10 @@ export function useAudioEngine({
     }
     if (ctxRef.current && mainGainRef.current) {
       mainGainRef.current.gain.cancelScheduledValues(ctxRef.current.currentTime);
-      mainGainRef.current.gain.setValueAtTime(1, ctxRef.current.currentTime);
+      mainGainRef.current.gain.setValueAtTime(
+        currentNormLinearRef.current,
+        ctxRef.current.currentTime
+      );
     }
     setIsPlaying(false);
   }, []);
@@ -734,12 +775,23 @@ export function useAudioEngine({
       (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch =
         audioFx.preservesPitch;
 
+      const incomingNorm = getTrackNormLinear(
+        track,
+        audioFx.normalizeLoudness ?? true
+      );
+      currentNormLinearRef.current = incomingNorm;
+
       if (ctx && mGain) {
         mGain.gain.cancelScheduledValues(ctx.currentTime);
         if (didOverlap) {
+          xfadeRampRef.current = {
+            trackId: track.id,
+            untilMs: Date.now() + overlapDur * 1000,
+          };
           mGain.gain.setValueAtTime(0.001, ctx.currentTime);
         } else {
-          mGain.gain.setValueAtTime(1, ctx.currentTime);
+          xfadeRampRef.current = { trackId: '', untilMs: 0 };
+          mGain.gain.setValueAtTime(incomingNorm, ctx.currentTime);
         }
       }
 
@@ -761,12 +813,16 @@ export function useAudioEngine({
         if (ctx && mGain && didOverlap) {
           mGain.gain.cancelScheduledValues(ctx.currentTime);
           mGain.gain.setValueAtTime(0.001, ctx.currentTime);
-          mGain.gain.linearRampToValueAtTime(1, ctx.currentTime + overlapDur);
+          mGain.gain.linearRampToValueAtTime(
+            incomingNorm,
+            ctx.currentTime + overlapDur
+          );
         }
       } catch {
+        xfadeRampRef.current = { trackId: '', untilMs: 0 };
         if (ctx && mGain) {
           mGain.gain.cancelScheduledValues(ctx.currentTime);
-          mGain.gain.setValueAtTime(1, ctx.currentTime);
+          mGain.gain.setValueAtTime(incomingNorm, ctx.currentTime);
         }
         if (reqId !== playReqIdRef.current) return;
         setIsPlaying(false);
@@ -783,6 +839,7 @@ export function useAudioEngine({
       onPlaybackError,
       audioFx.speed,
       audioFx.preservesPitch,
+      audioFx.normalizeLoudness,
       crossfadeSec,
     ]
   );

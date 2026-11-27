@@ -28,6 +28,7 @@ export interface Track {
   addedAt: number;
   isDemo?: boolean;
   fileName?: string;
+  loudnessGainDb?: number;
 }
 
 export interface TrackMetadataOverride {
@@ -70,6 +71,7 @@ export interface AudioFxSettings {
   lowpassHz?: number;
   crossfadeSec?: number;
   autoRadio?: boolean;
+  normalizeLoudness?: boolean;
 }
 
 export type VisualizerMode = 'ascii-bars' | 'dot-matrix' | 'oscilloscope';

@@ -328,12 +328,34 @@ def download(entry, base_count, total):
     return False, error_text(tail) or f"yt-dlp exit {code}"
 
 
+def measure_loudness_gain_db(audio_path):
+    if not FFMPEG:
+        return None
+    try:
+        null_sink = "NUL" if os.name == "nt" else "/dev/null"
+        res = run([
+            FFMPEG, "-hide_banner", "-nostats", "-i", str(audio_path),
+            "-af", "ebur128=peak=true:framelog=quiet",
+            "-f", "null", null_sink,
+        ])
+        i_matches = re.findall(r"^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", res.stderr, re.M)
+        tp_matches = re.findall(r"^\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", res.stderr, re.M)
+        if not i_matches or not tp_matches:
+            return -2.5
+        lufs = float(i_matches[-1])
+        true_peak = float(tp_matches[-1])
+        gain_db = min(0.0, -14.0 - lufs, -1.0 - true_peak)
+        return max(-14.0, round(gain_db, 2))
+    except Exception:
+        return None
+
+
 def write_manifest(entries, url, lyrics):
     manifest = []
     for entry in entries:
         audio = INBOX / f"{entry['id']}.mp3"
         if audio.exists():
-            manifest.append({
+            item = {
                 "id": entry["id"],
                 "file": audio.name,
                 "size": audio.stat().st_size,
@@ -345,7 +367,11 @@ def write_manifest(entries, url, lyrics):
                 # which playlist this file came from, so the app can rebuild
                 # playlist membership from disk without asking the bridge
                 "source": url,
-            })
+            }
+            gain_db = measure_loudness_gain_db(audio)
+            if gain_db is not None:
+                item["loudnessGainDb"] = gain_db
+            manifest.append(item)
 
     # a run only knows its own playlist, but the app restores the whole library
     # from this file, so tracks from earlier playlists must survive
